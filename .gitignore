@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+
+# Logs
+*.log
+
+# Environment / secrets
+.env
+
+# Test coverage
+coverage/
+
+# Temp scan artifacts (Trivy reports, clones)
+tmp/
+
+# Local AI-agent tooling
+.agents/
+.claude/
+skills-lock.json
+
+# Assignment brief (third-party document)
+docs/Backend - Gadi .pdf
