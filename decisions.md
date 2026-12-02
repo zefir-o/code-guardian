@@ -9,8 +9,9 @@ brief required versus what we decided.
 
 - **Ship:** core REST backend only (scan submission, status polling, streaming
   pipeline, cleanup, error handling).
-- **Out of scope:** React frontend (Bonus A), GraphQL (Bonus B — noted below),
-  Docker Compose memory-limit bonus (Bonus C).
+- **Also ship:** the Docker Compose constrained-memory runtime and its WSL
+  acceptance harness (Bonus C).
+- **Out of scope:** React frontend (Bonus A) and GraphQL (Bonus B — noted below).
 - The brief leaves "store" undefined and never asks for durability; we
   deliberately exceed it with a real database (see Persistence) because the
   target is a production-shaped service, while keeping the graded core
@@ -44,19 +45,19 @@ brief required versus what we decided.
 > ceremony. The worker pipeline composes clone → scan → read → filter → store
 > stages, while all external technologies sit behind ports and adapters.
 
-- `domain/` owns job/finding types, GitHub repository acceptance, and CRITICAL
+- `app/src/domain/` owns job/finding types, GitHub repository acceptance, and CRITICAL
   validation/filtering. It has no outward dependencies.
-- `service/` owns submission, queries, lifecycle, readiness, and report
-  processing. `service/ports/` defines tool-independent APIs for jobs,
+- `app/src/service/` owns submission, queries, lifecycle, readiness, and report
+  processing. `app/src/service/ports/` defines tool-independent APIs for jobs,
   findings, audit, transactions, scanner execution/availability, cloning,
   workspaces, report reading, web lifecycle, logging, and ID generation.
-- `worker/` contains only generic scheduling and pipeline orchestration; it
+- `app/src/worker/` contains only generic scheduling and pipeline orchestration; it
   depends on service use cases and ports, never Trivy or persistence adapters.
-- `controller/` contains the Fastify web implementation and maps typed
+- `app/src/controller/` contains the Fastify web implementation and maps typed
   application errors to HTTP responses.
-- `infrastructure/` contains Prisma/SQLite, Trivy, Git, Node
+- `app/src/infrastructure/` contains Prisma/SQLite, Trivy, Git, Node
   filesystem/subprocess, `stream-json`, and Pino implementations.
-- `src/index.ts` is the only composition root that selects concrete adapters.
+- `app/src/index.ts` is the only composition root that selects concrete adapters.
 - A future GraphQL API becomes resolvers calling the same service layer;
   nothing below the transport changes.
 
@@ -76,11 +77,11 @@ them; they are no longer accepted implementation behavior.
   application-owned contracts. Repository and CRITICAL policies live in the
   domain, state changes and audit writes share a transactional unit of work,
   workers have no Trivy dependency, and concrete selection is centralized in
-  `src/index.ts`.
+  `app/src/index.ts`.
 
 ## Persistence
 
-- **SQLite via Prisma**, DB file at `./data/code-guardian.db`, migrations
+- **SQLite via Prisma**, DB file at `app/data/code-guardian.db` relative to the repository root, migrations
   committed. `JobStore`, `FindingStore`, and `AuditTrail` are separate
   application-owned APIs with Prisma adapters. `ScanUnitOfWork` supplies
   transaction-bound job and audit stores so every state change and its event
@@ -98,23 +99,30 @@ them; they are no longer accepted implementation behavior.
 
 ## Worker pool
 
-- In-process pool, size from `SCAN_WORKERS` env, **default 2**.
-- Sizing rationale (documented in README): per-scan cost is a few MB of
-  stream-parser buffers plus one `trivy` client process (tens of MB for fs
-  scans); 2 workers stay comfortably inside a 150 MB heap / 256 MB pod.
-  Production sizing comes from load tests, hence the env var.
+- In-process pool, size from `SCAN_WORKERS` env, **default 2** for unconstrained
+  local development and **fixed at 1** in the constrained Compose runtime.
+- Total-memory acceptance includes the application, Git, Trivy, database, and
+  helpers. A V8 heap flag alone is not pod-memory evidence; raising the worker
+  count requires a new measured concurrent workload.
 
 ## Scanner
 
 - One `Scanner` interface, two execution modes (`TRIVY_MODE`):
-  - **`local` (default):** spawn `trivy fs --format json --output <file> <dir>`
-    from PATH via `child_process.spawn` with an argument array (no shell, so
-    no URL injection).
+  - **`local` (default):** spawn `trivy fs --parallel 1 --scanners vuln
+    --list-all-pkgs=false --format json --output <file> <dir>` from PATH via
+    `child_process.spawn` with an argument array (no shell, so no URL injection).
+    The options bound analysis concurrency and omit secret/all-package output
+    that the application never consumes; CRITICAL filtering remains in domain
+    policy.
   - **`server`:** `TRIVY_SERVERS` is a configurable comma-separated list of N
     server URLs (`http://` or `https://`); the worker runs
     `trivy fs --server <url>` as a client. The clone and the JSON report stay
     local to the worker; only vulnerability matching happens server-side
     (verified against Trivy client/server docs).
+- **Constrained image databases:** the Dockerfile preloads Trivy's vulnerability
+  and Java databases as the runtime user. Compose skips runtime DB updates to
+  avoid the measured download/cache peak; rebuild the image to refresh them.
+  Non-container local development continues to use Trivy's normal updates.
 - **Severity filtering is application policy.** The `stream-json` adapter only
   navigates and streams vulnerability values; the domain validates and selects
   exact `CRITICAL` findings, and `ReportProcessingService` batches and stores
@@ -184,14 +192,31 @@ them; they are no longer accepted implementation behavior.
 
 ## Verification
 
-- `scripts/generate-fixture.ts` fabricates a 500 MB+ Trivy-shaped JSON (a
+- `app/scripts/generate-fixture.ts` fabricates a 500 MB+ Trivy-shaped JSON (a
   real NodeGoat scan is far too small to exercise the OOM requirement — the
   brief assumes 500 MB but provides no such asset).
-- README documents `npm run generate-fixture -- tmp/trivy-fixture.json 525`
-  followed by
+- README documents running `npm run generate-fixture -- tmp/trivy-fixture.json 525`
+  from `app/`, followed by
   `node --max-old-space-size=150 dist/index.js --self-test tmp/trivy-fixture.json`.
   The self-test uses production report processing and compares parsed and
   persisted counts without reading the finding collection.
+- **Persistent routine verification:** `npm test` performs strict test
+  type-checking and runs the explicit cross-platform `app/test/index.ts` entry;
+  `npm run test:coverage` adds Node's per-file TypeScript source coverage.
+  Tests use `node:test`, `tsx`, and typed mocks/fakes at external process,
+  clock, network, persistence, and workspace boundaries, while retaining real
+  domain/service/policy orchestration, streaming-parser I/O, Fastify injection,
+  and migration-built disposable SQLite components. No routine test uses the
+  development database, real Git/Trivy, or a listening network port.
+- **Routine memory regression:** a streamed 10,001-finding report with ignored
+  payload fields runs through the production reader and processor in a child
+  with a 64 MiB old-space cap. The parent requires exactly 2,501 CRITICAL
+  findings, maximum 500-item writes, at most 48 MiB sampled heap and 192 MiB
+  maximum RSS, and reports measured values. Its store keeps only counters and
+  metrics, not expected findings. Missing metrics, incorrect counts, OOM,
+  non-zero exits, and excess resource use fail the suite. This fast regression
+  does not replace the 525 MiB self-test or the WSL whole-container cgroup,
+  real-scan, failure, and negative-control acceptance workloads.
 
 ## Micro-defaults
 

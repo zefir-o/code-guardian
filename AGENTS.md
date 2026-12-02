@@ -12,17 +12,21 @@ The assignment's target repository is a GitHub fork of **OWASP NodeGoat**. The s
 2. Memory efficiency under the streaming constraint (pass/fail for the assignment).
 3. Robust error handling, type safety, and observability.
 
-**Current implementation status:** the core backend is implemented in strict ESM TypeScript with Fastify, Prisma/SQLite, Trivy local and server modes, a bounded worker pool, streaming CRITICAL-only report processing, durable job events, restart recovery, structured logging, graceful shutdown, and a 500 MiB+ fixture self-test. `README.md`, the npm lockfile, and committed Prisma migrations are present. There is no persistent automated test suite, Dockerfile, or Compose file.
+**Current implementation status:** the core backend is implemented in strict ESM TypeScript with Fastify, Prisma/SQLite, Trivy local and server modes, a bounded worker pool, streaming CRITICAL-only report processing, durable job events, restart recovery, structured logging, graceful shutdown, and a 500 MiB+ fixture self-test. `README.md`, the npm lockfile, committed Prisma migrations, an application-local Dockerfile, root Compose runtime, WSL cgroup memory-verification harness, and a persistent unit/component/memory test suite are present.
 
 The authoritative assignment details are in `docs/Backend - Gadi .pdf`.
 
 ## Current directory layout
 
-- `src/`: application code separated into `controller/`, `service/` (including `ports/`), `worker/`, `infrastructure/` (persistence, scanner, filesystem, Git, report, logging, and process adapters), `domain/`, and `config/`; `src/index.ts` is the composition root.
-- `prisma/`: SQLite schema and migrations for jobs, vulnerabilities, and job events.
-- `scripts/generate-fixture.ts`: streaming generator for Trivy-shaped reports of a configurable size.
-- `README.md`: installation, configuration, API, server-pool, and memory self-test instructions.
-- `package.json`, `package-lock.json`, `tsconfig.json`: Node.js dependencies, scripts, and strict ESM TypeScript configuration.
+- `app/`: self-contained npm application package and Docker build context; local npm commands run from this directory.
+- `app/src/`: application code separated into `controller/`, `service/` (including `ports/`), `worker/`, `infrastructure/` (persistence, scanner, filesystem, Git, report, logging, and process adapters), `domain/`, and `config/`; `app/src/index.ts` is the composition root.
+- `app/prisma/`: SQLite schema and migrations for jobs, vulnerabilities, and job events.
+- `app/scripts/generate-fixture.ts`: streaming generator for Trivy-shaped reports of a configurable size.
+- `app/scripts/memory/`: WSL/Compose acceptance runner, cgroup peak/limit checks, real API workloads, negative controls, and failure-path checks.
+- `app/Dockerfile`, `app/.dockerignore`, `docker-compose.yml`: self-contained Node 24/Trivy 0.77.0 image and exact-byte constrained runtime. Compose uses `./app` as its build context.
+- `README.md`: installation, configuration, API, server-pool, routine tests, and memory self-test instructions.
+- `app/test/`: persistent unit, component, and memory regression suites; `app/test/index.ts` is the explicit cross-platform entry point, with typed shared helpers under `app/test/helpers/`.
+- `app/package.json`, `app/package-lock.json`, `app/tsconfig.json`, `app/tsconfig.test.json`: Node.js dependencies, scripts, strict production ESM TypeScript configuration, and no-emit source/test type-checking.
 - `docs/Backend - Gadi .pdf`: assignment objectives, API contract, constraints, evaluation criteria, self-test, and submission requirements.
 - `decisions.md`: the agreed design for the service (scope, API contract, layering, persistence, scanner modes, worker pool, security, observability, verification), including assumptions and trade-offs made where the brief is ambiguous. Implementation must follow it.
 
@@ -73,35 +77,36 @@ Optional extensions in the brief are:
 - A **GraphQL** API instead of REST, with a scan shape containing `id`, `status`, and `criticalVulnerabilities`.
 - A `docker-compose.yml` with the application service limited to `mem_limit: 200m` to exercise the streaming implementation.
 
-These are bonuses, not current components. The REST endpoints above are the baseline contract; GraphQL is an optional alternative rather than an additional implemented API.
+React and GraphQL remain bonuses, not current components. The Compose memory-limit bonus is implemented with a stricter configured `mem_limit: 200000000` and matching swap limit. The REST endpoints above are the baseline contract; GraphQL is an optional alternative rather than an additional implemented API.
 
 ## Build and run
 
-Install, migrate, build, and run with:
+Install, migrate, build, and run from the application directory:
 
 ```sh
+cd app
 npm ci
 npm run prisma:deploy
 npm run build
 npm start
 ```
 
-Other available commands are `npm run dev`, `npm run prisma:generate`, and `npm run generate-fixture -- <output-path> <size-in-MiB>`. No lint, formatter, or persistent test-runner script is configured.
+Other available commands, also run from `app/`, are `npm run dev`, `npm run prisma:generate`, `npm run generate-fixture -- <output-path> <size-in-MiB>`, `npm test`, `npm run test:typecheck`, and `npm run test:coverage`. No lint or formatter script is configured.
 
-Generate a large fixture and run the post-build memory check with:
+Generate a large fixture and run the post-build memory check from `app/` with:
 
 ```sh
 npm run generate-fixture -- tmp/trivy-fixture.json 525
 node --max-old-space-size=150 dist/index.js --self-test tmp/trivy-fixture.json
 ```
 
-The self-test creates a Finished job in the local development database and logs finding counts and memory usage.
+The self-test creates a Finished job in an isolated temporary SQLite database, removes it afterward, and logs finding counts and memory usage.
 
 ## Development conventions
 
 The implementation uses Node.js 20+ ESM, TypeScript `strict` with `noUncheckedIndexedAccess`, `.js` import specifiers in TypeScript source, and constructor/function injection. Follow these existing conventions:
 
-- **Clean architecture is the primary goal** (see Project overview). Domain and service code must not import controller or infrastructure implementations. Application-owned contracts live in `src/service/ports/`; Prisma, Trivy, Fastify, Pino, filesystem, subprocess, and `stream-json` implementations stay in outer adapters. Only `src/index.ts` selects concrete implementations.
+- **Clean architecture is the primary goal** (see Project overview). Domain and service code must not import controller or infrastructure implementations. Application-owned contracts live in `app/src/service/ports/`; Prisma, Trivy, Fastify, Pino, filesystem, subprocess, and `stream-json` implementations stay in outer adapters. Only `app/src/index.ts` selects concrete implementations.
 - Preserve controller/service/worker separation. Workers coordinate use cases and ports without Trivy-specific scheduling; business policy belongs in domain/service code.
 - Keep `JobStore`, `FindingStore`, and `AuditTrail` cohesive and use `ScanUnitOfWork` for atomic job-state/audit transitions.
 - Use TypeScript interfaces for API and vulnerability data and avoid `any`.
@@ -115,14 +120,13 @@ No formatter or linter is configured. Match the existing naming and code style, 
 
 ## Testing and verification
 
-No persistent test suite or test runner is configured. The README-documented fixture self-test and behavioral checks are the primary verification:
+From `app/`, run the persistent routine suite with `npm test`, strict source/test checking with `npm run test:typecheck`, and Node's per-file TypeScript coverage with `npm run test:coverage`. The explicit `app/test/index.ts` entry imports all suites; keep it current when adding files. `app/tsconfig.test.json` includes `app/src/` and `app/test/` with `noEmit`, so test builds do not write into `app/dist/`.
 
-1. Generate at least a 500 MiB report and run the built self-test with `node --max-old-space-size=150 dist/index.js --self-test <report>`.
-2. Exercise a real scan through the API and confirm submission returns immediately with `Queued` and a `scanId`.
-3. Verify processing completes without loading the entire result into memory and returns only `CRITICAL` vulnerabilities.
-4. Verify removal of both the temporary clone and Trivy JSON file, including after scanner or filesystem failures.
-5. Exercise Trivy failure and disk-full behavior and confirm that the job becomes `Failed` with appropriate error handling.
-6. If the Docker bonus is implemented, also verify streaming under the Compose `mem_limit: 200m` setting.
+Use `node:test`, `node:assert/strict`, and typed mocks/fakes at subprocess, clock, network, persistence, workspace, and service-port boundaries. Exercise real domain/service policy and orchestration; use real streaming-parser I/O, Fastify injection, and migration-built disposable SQLite databases where component behavior matters. Restore globals and fake clocks after each test. Routine tests must not open listening ports, invoke real Git/Trivy, touch the configured development database, retain whole expected-finding collections, or leave temporary state.
+
+The routine memory regression streams 10,001 mixed-severity findings with ignored payloads through production report processing in a `--max-old-space-size=64` child. It requires exactly 2,501 CRITICAL findings, writes no batch over 500, reports peak sampled heap and maximum RSS, and enforces 48 MiB sampled-heap and 192 MiB RSS budgets. Incorrect counts, missing metrics, OOM, non-zero exits, and budget excess fail the test.
+
+The README-documented 525 MiB fixture self-test and WSL behavioral checks remain required acceptance layers. Through WSL Ubuntu, `bash app/scripts/memory/verify-wsl.sh all` runs the missing-accounting and OOM negative controls, a 525 MiB fixture, two real local scans, two server-mode scans, scanner failure, and low-disk behavior under Compose's configured `mem_limit: 200000000` with swap disabled. The harness validates Docker's configured values and the kernel's page-aligned effective limit, records whole-container peak/headroom, and rejects missing accounting or OOM; the routine process-local memory regression and final Node RSS are not whole-container acceptance evidence.
 
 For the optional React client, verify submission, two-second polling, and result display after `Finished`. Passing a small-report test alone is not evidence that the out-of-memory requirement is satisfied.
 
@@ -136,6 +140,4 @@ For the optional React client, verify submission, two-second polling, and result
 
 The assignment requires submission as a public GitHub repository. `README.md` now documents local installation, configuration, API use, Trivy server pools, and the memory self-test; no public remote has been configured by the implementation work.
 
-There is no implemented deployment process. The constrained Kubernetes pod is a runtime assumption for design and testing, not an included Kubernetes manifest. Docker Compose with a 200 MB application memory limit is optional bonus work; it should not be documented as existing deployment infrastructure until added.
-
-There is no implemented deployment process. The constrained Kubernetes pod is a runtime assumption for design and testing, not an included Kubernetes manifest. Docker Compose with a 200 MB application memory limit is optional bonus work; it should not be documented as existing deployment infrastructure until added.
+There is no Kubernetes manifest or production deployment process. The constrained Kubernetes pod remains a runtime assumption. Root Docker Compose configuration and WSL acceptance checks are implemented for local verification; passing evidence must cover every documented workload before the configuration is called compliant.

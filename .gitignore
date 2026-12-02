@@ -14,7 +14,7 @@ dist/
 coverage/
 
 # Local database
-/data/
+/app/data/
 
 # Temp scan artifacts (Trivy reports, clones)
 tmp/

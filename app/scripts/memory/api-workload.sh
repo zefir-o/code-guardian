@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+mode="${1:?local or server mode is required}"
+[[ "$mode" == "local" || "$mode" == "server" ]]
+log=/tmp/code-guardian-api.log
+client_evidence=/tmp/code-guardian-api-evidence.json
+monitor_result=/tmp/code-guardian-process-evidence.json
+rm -f "$log" "$client_evidence" "$monitor_result"
+rm -rf /tmp/code-guardian
+
+peak_path=/sys/fs/cgroup/memory.peak
+[[ -r "$peak_path" ]] || peak_path=/sys/fs/cgroup/memory.max_usage_in_bytes
+node /app/node_modules/prisma/build/index.js migrate deploy
+printf '{"stage":"migrations","peakBytes":%s}\n' "$(<"$peak_path")"
+node /app/dist/index.js >"$log" 2>&1 &
+service_pid=$!
+monitor_pid=
+cleanup_service() {
+  if kill -0 "$service_pid" 2>/dev/null; then
+    kill -TERM "$service_pid" 2>/dev/null || true
+    wait "$service_pid" 2>/dev/null || true
+  fi
+}
+cleanup_monitor() {
+  if [[ -n "$monitor_pid" ]] && kill -0 "$monitor_pid" 2>/dev/null; then
+    kill -TERM "$monitor_pid" 2>/dev/null || true
+    wait "$monitor_pid" 2>/dev/null || true
+  fi
+}
+cleanup_workload() {
+  cleanup_service
+  cleanup_monitor
+}
+trap cleanup_workload EXIT
+
+ready=false
+for _ in $(seq 1 120); do
+  if curl -fsS http://127.0.0.1:3000/ready >/dev/null 2>&1; then
+    ready=true
+    break
+  fi
+  sleep 1
+done
+[[ "$ready" == "true" ]]
+printf '{"stage":"ready","peakBytes":%s}\n' "$(<"$peak_path")"
+
+bash /app/scripts/memory/process-monitor.sh "$monitor_result" "$service_pid" &
+monitor_pid=$!
+git --version
+trivy --version
+API_RESULT_PATH="$client_evidence" node /app/scripts/memory/api-client.mjs
+printf '{"stage":"scans-complete","peakBytes":%s}\n' "$(<"$peak_path")"
+cleanup_workload
+trap - EXIT
+
+API_LOG="$log" API_RESULT_PATH="$client_evidence" MONITOR_RESULT="$monitor_result" API_MODE="$mode" node -e '
+  const fs = require("node:fs");
+  const entries = fs.readFileSync(process.env.API_LOG, "utf8").trim().split("\n").flatMap((line) => {
+    try { return [JSON.parse(line)]; } catch { return []; }
+  });
+  const claims = entries.filter((entry) => entry.msg === "job claimed");
+  const trivyStarts = entries.filter((entry) => entry.msg === "external command started" && entry.command === "trivy");
+  const cloneStarts = entries.filter((entry) => entry.msg === "external command started" && entry.command === "git");
+  const cleanup = entries.filter((entry) => entry.msg === "workspace cleanup completed");
+  const maxActiveScans = Math.max(0, ...claims.map((entry) => entry.activeScans));
+  if (claims.length !== 2 || maxActiveScans !== 1) throw new Error("two scans did not execute serially with one active pipeline");
+  if (trivyStarts.length !== 2 || cloneStarts.length !== 2 || cleanup.length !== 2) {
+    throw new Error("expected two clone, scanner, and cleanup executions");
+  }
+  const monitor = JSON.parse(fs.readFileSync(process.env.MONITOR_RESULT, "utf8"));
+  if (monitor.maxObservedManagedGitProcesses > 1 || monitor.maxObservedManagedTrivyProcesses > 1 || monitor.maxObservedTrivyProcesses > 1) {
+    throw new Error(`managed subprocess bound exceeded: ${JSON.stringify(monitor)}`);
+  }
+  const workspace = "/tmp/code-guardian";
+  if (fs.existsSync(workspace) && fs.readdirSync(workspace).length !== 0) throw new Error("scan workspaces remain");
+  const client = JSON.parse(fs.readFileSync(process.env.API_RESULT_PATH, "utf8"));
+  console.log(JSON.stringify({
+    workload: "api",
+    mode: process.env.API_MODE,
+    scanCount: claims.length,
+    maxActiveScans,
+    ...monitor,
+    cleanup: true,
+    ...client,
+  }));
+'
+rm -f "$log" "$client_evidence" "$monitor_result"
+rm -rf /tmp/code-guardian

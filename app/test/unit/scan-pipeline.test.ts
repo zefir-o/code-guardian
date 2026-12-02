@@ -1,0 +1,237 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { GitRepositoryCloner, CLONE_TIMEOUT_MS } from "../../src/infrastructure/git/git-repository-cloner.js";
+import { runCommand, type CommandRunner } from "../../src/infrastructure/process/run-command.js";
+import { LocalTrivyScanner, TRIVY_TIMEOUT_MS } from "../../src/infrastructure/scanner/local-trivy-scanner.js";
+import { ScanFailureError } from "../../src/service/errors.js";
+import type { JobStatusUpdate } from "../../src/service/ports/job-store.js";
+import type { RepositoryCloner } from "../../src/service/ports/repository-cloner.js";
+import type { Scanner } from "../../src/service/ports/scanner.js";
+import type { ScanWorkspace, WorkspaceManager } from "../../src/service/ports/workspace-manager.js";
+import type { ReportProcessingService } from "../../src/service/report-processing.js";
+import type { ScanLifecycle } from "../../src/service/scan-lifecycle.js";
+import { ScanPipeline } from "../../src/worker/scan-pipeline.js";
+import { createJob, silentLogger } from "../helpers/factories.js";
+import { FakeChild } from "../helpers/fake-child.js";
+
+const workspace: ScanWorkspace = { root: "root", cloneDir: "clone", reportPath: "report.json" };
+const job = createJob({ id: "scan-1", status: "Scanning" });
+
+async function waitForChild(child: FakeChild): Promise<void> {
+  for (let attempt = 0; attempt < 20 && child.listenerCount("close") === 0; attempt += 1) {
+    await Promise.resolve();
+  }
+  assert.equal(child.listenerCount("close"), 1);
+}
+
+interface HarnessOverrides {
+  prepare?: WorkspaceManager["prepare"];
+  cleanup?: WorkspaceManager["cleanup"];
+  clone?: RepositoryCloner["clone"];
+  scan?: Scanner["scan"];
+  process?: ReportProcessingService["process"];
+  transitionStatus?: ScanLifecycle["transitionStatus"];
+  cloner?: RepositoryCloner;
+  scanner?: Scanner;
+}
+
+function pipelineHarness(overrides: HarnessOverrides = {}) {
+  const events: string[] = [];
+  const transitions: Array<{ id: string; update: JobStatusUpdate }> = [];
+  let cleanups = 0;
+  const lifecycle = {
+    async transitionStatus(id: string, update: JobStatusUpdate): Promise<void> {
+      events.push(`transition:${update.status}`);
+      transitions.push({ id, update });
+      await overrides.transitionStatus?.(id, update);
+    },
+  } as unknown as ScanLifecycle;
+  const workspaces: WorkspaceManager = {
+    async prepare(scanId) {
+      events.push("prepare");
+      if (overrides.prepare) return overrides.prepare(scanId);
+      return workspace;
+    },
+    async cleanup(value) {
+      events.push("cleanup");
+      cleanups += 1;
+      if (overrides.cleanup) return overrides.cleanup(value);
+    },
+  };
+  const cloner: RepositoryCloner = overrides.cloner ?? {
+    async clone(input) {
+      events.push("clone");
+      await overrides.clone?.(input);
+    },
+  };
+  const scanner: Scanner = overrides.scanner ?? {
+    async scan(input) {
+      events.push("scan");
+      await overrides.scan?.(input);
+    },
+  };
+  const reports = {
+    async process(scanId: string, reportPath: string): Promise<number> {
+      events.push("report");
+      return overrides.process ? overrides.process(scanId, reportPath) : 0;
+    },
+  } as unknown as ReportProcessingService;
+  const pipeline = new ScanPipeline(lifecycle, scanner, workspaces, cloner, reports, silentLogger);
+  return { pipeline, events, transitions, cleanupCount: () => cleanups };
+}
+
+test("runs every stage in order, finalizes, and cleans up once", async () => {
+  const harness = pipelineHarness();
+  await harness.pipeline.run(job);
+  assert.deepEqual(harness.events, ["prepare", "clone", "scan", "report", "transition:Finished", "cleanup"]);
+  assert.equal(harness.cleanupCount(), 1);
+});
+
+test("maps preparation, clone, scan, report, and finalization failures", async () => {
+  const cases: Array<{
+    stage: string;
+    overrides: HarnessOverrides;
+    code: string;
+    cleanups: number;
+  }> = [
+    {
+      stage: "preparation",
+      overrides: { async prepare() { throw new Error("disk full"); } },
+      code: "WORKSPACE_PREPARATION_FAILED",
+      cleanups: 0,
+    },
+    {
+      stage: "clone",
+      overrides: { async clone() { throw new Error("clone failed"); } },
+      code: "CLONE_FAILED",
+      cleanups: 1,
+    },
+    {
+      stage: "scan",
+      overrides: { async scan() { throw new Error("scan failed"); } },
+      code: "SCAN_FAILED",
+      cleanups: 1,
+    },
+    {
+      stage: "report",
+      overrides: { async process() { throw new Error("parse failed"); } },
+      code: "REPORT_PROCESSING_FAILED",
+      cleanups: 1,
+    },
+    {
+      stage: "finalization",
+      overrides: { async transitionStatus(_id, update) {
+        if (update.status === "Finished") throw new Error("database full");
+      } },
+      code: "SCAN_FAILED",
+      cleanups: 1,
+    },
+  ];
+
+  for (const scenario of cases) {
+    const harness = pipelineHarness(scenario.overrides);
+    await harness.pipeline.run(job);
+    const failure = harness.transitions.at(-1)?.update;
+    assert.ok(failure?.status === "Failed", scenario.stage);
+    assert.equal(failure.failure.code, scenario.code, scenario.stage);
+    assert.equal(harness.cleanupCount(), scenario.cleanups, scenario.stage);
+  }
+});
+
+test("preserves adapter failure codes and truncates long messages", async () => {
+  const timeout = pipelineHarness({
+    async clone() {
+      throw new ScanFailureError({ code: "CLONE_TIMEOUT", message: "deadline" });
+    },
+  });
+  await timeout.pipeline.run(job);
+  const timeoutUpdate = timeout.transitions[0]?.update;
+  assert.ok(timeoutUpdate?.status === "Failed");
+  assert.equal(timeoutUpdate.failure.code, "CLONE_TIMEOUT");
+
+  const long = pipelineHarness({
+    async clone() { throw new Error("x".repeat(5_000)); },
+  });
+  await long.pipeline.run(job);
+  const longUpdate = long.transitions[0]?.update;
+  assert.ok(longUpdate?.status === "Failed");
+  assert.equal(longUpdate.failure.message.length, 4_000);
+});
+
+test("maps non-adapter failures to SCAN_ABORTED when aborted", async () => {
+  const controller = new AbortController();
+  controller.abort();
+  const harness = pipelineHarness({ async clone() { throw new Error("terminated"); } });
+  await harness.pipeline.run(job, controller.signal);
+  const update = harness.transitions[0]?.update;
+  assert.ok(update?.status === "Failed");
+  assert.equal(update.failure.code, "SCAN_ABORTED");
+});
+
+test("turns cleanup failure after success into WORKSPACE_CLEANUP_FAILED", async () => {
+  const harness = pipelineHarness({ async cleanup() { throw new Error("permission denied"); } });
+  await harness.pipeline.run(job);
+  assert.deepEqual(harness.transitions.map(({ update }) => update.status), ["Finished", "Failed"]);
+  const failure = harness.transitions[1]?.update;
+  assert.ok(failure?.status === "Failed");
+  assert.equal(failure.failure.code, "WORKSPACE_CLEANUP_FAILED");
+  assert.equal(failure.failure.message, "workspace cleanup failed: permission denied");
+  assert.equal(harness.cleanupCount(), 1);
+});
+
+test("preserves the original failure when cleanup also fails", async () => {
+  const harness = pipelineHarness({
+    async scan() { throw new Error("scanner failed"); },
+    async cleanup() { throw new Error("cleanup failed"); },
+  });
+  await harness.pipeline.run(job);
+  assert.equal(harness.transitions.length, 1);
+  const failure = harness.transitions[0]?.update;
+  assert.ok(failure?.status === "Failed");
+  assert.equal(failure.failure.code, "SCAN_FAILED");
+  assert.equal(harness.cleanupCount(), 1);
+});
+
+test("propagates a real clone timeout to terminal state and cleans up once", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const child = new FakeChild();
+  const runner: CommandRunner = (options) => runCommand(options, () => child);
+  const cloner = new GitRepositoryCloner(silentLogger, CLONE_TIMEOUT_MS, runner);
+  const harness = pipelineHarness({ cloner });
+  const completion = harness.pipeline.run(job);
+  await waitForChild(child);
+
+  t.mock.timers.tick(CLONE_TIMEOUT_MS);
+  assert.deepEqual(child.killSignals, ["SIGTERM"]);
+  t.mock.timers.tick(5_000);
+  child.close(null, "SIGKILL");
+  await completion;
+
+  const failure = harness.transitions[0]?.update;
+  assert.ok(failure?.status === "Failed");
+  assert.equal(failure.failure.code, "CLONE_TIMEOUT");
+  assert.equal(harness.cleanupCount(), 1);
+});
+
+test("propagates a real scanner timeout to terminal state and cleans up once", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const child = new FakeChild();
+  const runner: CommandRunner = (options) => runCommand(options, () => child);
+  const scanner = new LocalTrivyScanner(silentLogger, "trivy", TRIVY_TIMEOUT_MS, runner);
+  const harness = pipelineHarness({ scanner });
+  const completion = harness.pipeline.run(job);
+  await waitForChild(child);
+  await Promise.resolve();
+
+  t.mock.timers.tick(TRIVY_TIMEOUT_MS);
+  assert.deepEqual(child.killSignals, ["SIGTERM"]);
+  t.mock.timers.tick(5_000);
+  child.close(null, "SIGKILL");
+  await completion;
+
+  const failure = harness.transitions[0]?.update;
+  assert.ok(failure?.status === "Failed");
+  assert.equal(failure.failure.code, "SCAN_TIMEOUT");
+  assert.equal(harness.cleanupCount(), 1);
+});

@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+cd "$root"
+evidence_dir="${EVIDENCE_DIR:-$root/tmp/memory-evidence}"
+image=code-guardian:node24.14.1-trivy0.77.0
+mkdir -p "$evidence_dir"
+
+remove_container() {
+  docker rm -f -v "$1" >/dev/null 2>&1 || true
+}
+
+run_workload() {
+  local mode="$1"
+  shift
+  local name="code-guardian-memory-${mode}"
+  local service="${COMPOSE_SERVICE:-app}"
+  local result_container_path="${RESULT_CONTAINER_PATH:-/tmp/code-guardian-memory-evidence.json}"
+  remove_container "$name"
+  rm -f "$evidence_dir/$mode.json"
+  set +e
+  COMPOSE_PROFILES="${COMPOSE_PROFILES:-}" IMAGE_REF="$image" docker compose run --name "$name" --no-deps --volume /app/data \
+    --entrypoint bash -e MEMORY_MODE="$mode" -e IMAGE_REF="$image" -e MEMORY_RESULT_PATH="$result_container_path" \
+    -e TRIVY_MODE="${TRIVY_MODE:-local}" -e TRIVY_SERVERS="${TRIVY_SERVERS:-}" \
+    "$service" /app/scripts/memory/container-runner.sh "$@"
+  local run_status=$?
+  set -e
+  local state configured_memory configured_swap oom exit_code
+  state="$(docker inspect --format '{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}} {{.State.OOMKilled}} {{.State.ExitCode}}' "$name")"
+  read -r configured_memory configured_swap oom exit_code <<<"$state"
+  if docker cp "$name:$result_container_path" "$evidence_dir/$mode.json" >/dev/null 2>&1; then
+    cat "$evidence_dir/$mode.json"
+  fi
+  remove_container "$name"
+  if [[ "$configured_memory" != "200000000" || "$configured_swap" != "200000000" ]]; then
+    echo "{\"mode\":\"$mode\",\"outcome\":\"failed\",\"correctness\":false,\"configuredMemory\":$configured_memory,\"configuredMemorySwap\":$configured_swap}" >&2
+    return 1
+  fi
+  if [[ "$oom" == "true" ]]; then
+    echo "{\"mode\":\"$mode\",\"outcome\":\"oom\",\"correctness\":false,\"exitCode\":$exit_code}" >&2
+    return 1
+  fi
+  if [[ $run_status -ne 0 || "$exit_code" != "0" || ! -s "$evidence_dir/$mode.json" ]]; then
+    echo "{\"mode\":\"$mode\",\"outcome\":\"failed\",\"correctness\":false,\"runnerExitCode\":$run_status,\"exitCode\":$exit_code}" >&2
+    return 1
+  fi
+}
+
+case "${1:-}" in
+  build)
+    docker compose build app
+    docker compose up -d --force-recreate --no-deps app
+    ready=false
+    for _ in $(seq 1 60); do
+      if docker compose exec -T app curl -fsS http://127.0.0.1:3000/ready >/dev/null 2>&1; then
+        ready=true
+        break
+      fi
+      sleep 1
+    done
+    docker compose exec -T app git --version
+    docker compose exec -T app trivy --version
+    [[ "$ready" == "true" ]]
+    docker compose exec -T app curl -fsS http://127.0.0.1:3000/ready
+    docker compose down --remove-orphans
+    ;;
+  missing-accounting)
+    name=code-guardian-memory-missing-accounting
+    remove_container "$name"
+    set +e
+    docker compose run --name "$name" --no-deps --volume /app/data --entrypoint bash \
+      -e MEMORY_MODE=missing-accounting -e CGROUP_ROOT=/nonexistent \
+      app /app/scripts/memory/container-runner.sh true
+    status=$?
+    set -e
+    docker cp "$name:/tmp/code-guardian-memory-evidence.json" "$evidence_dir/missing-accounting.json" >/dev/null
+    remove_container "$name"
+    [[ $status -ne 0 ]]
+    grep -q '"outcome":"inconclusive"' "$evidence_dir/missing-accounting.json"
+    cat "$evidence_dir/missing-accounting.json"
+    ;;
+  negative-control)
+    name=code-guardian-memory-negative-control
+    remove_container "$name"
+    set +e
+    docker compose run --name "$name" --no-deps --volume /app/data \
+      --entrypoint node -e NODE_OPTIONS=--max-old-space-size=512 app -e '
+        const buffers = [];
+        for (;;) {
+          buffers.push(Buffer.alloc(16 * 1024 * 1024, 1));
+        }
+      '
+    status=$?
+    set -e
+    state="$(docker inspect --format '{{.State.OOMKilled}} {{.State.ExitCode}}' "$name")"
+    remove_container "$name"
+    oom="${state%% *}"
+    exit_code="${state##* }"
+    if [[ $status -eq 0 || "$oom" != "true" || "$exit_code" == "0" ]]; then
+      echo "{\"mode\":\"negative-control\",\"outcome\":\"failed\",\"oomKilled\":$oom,\"exitCode\":$exit_code}" >&2
+      exit 1
+    fi
+    printf '{"mode":"negative-control","outcome":"passed","oomKilled":true,"exitCode":%s}\n' "$exit_code" | tee "$evidence_dir/negative-control.json"
+    ;;
+  limits)
+    run_workload limits true
+    ;;
+  fixture)
+    run_workload fixture bash /app/scripts/memory/fixture-workload.sh
+    ;;
+  local)
+    TRIVY_MODE=local run_workload local bash /app/scripts/memory/api-workload.sh local
+    ;;
+  server)
+    docker compose --profile server up -d --force-recreate --no-build trivy-server
+    trap 'docker compose stop trivy-server >/dev/null 2>&1 || true; docker compose rm -f trivy-server >/dev/null 2>&1 || true' EXIT
+    TRIVY_MODE=server TRIVY_SERVERS=http://trivy-server:4954 \
+      run_workload server bash /app/scripts/memory/api-workload.sh server
+    ;;
+  scanner-failure)
+    run_workload scanner-failure bash /app/scripts/memory/failure-workload.sh scanner
+    ;;
+  disk-full)
+    COMPOSE_PROFILES=verification COMPOSE_SERVICE=disk-full \
+      RESULT_CONTAINER_PATH=/app/data/memory-evidence.json \
+      run_workload disk-full bash /app/scripts/memory/failure-workload.sh preparation
+    ;;
+  failures)
+    "$0" scanner-failure
+    "$0" disk-full
+    ;;
+  all)
+    "$0" missing-accounting
+    "$0" negative-control
+    "$0" fixture
+    "$0" local
+    "$0" server
+    "$0" failures
+    ;;
+  *)
+    echo 'usage: app/scripts/memory/verify-wsl.sh build|missing-accounting|negative-control|limits|fixture|local|server|failures|all' >&2
+    exit 2
+    ;;
+esac

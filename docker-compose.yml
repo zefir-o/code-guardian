@@ -1,0 +1,49 @@
+name: code-guardian
+
+services:
+  app:
+    build:
+      context: ./app
+      dockerfile: Dockerfile
+    image: code-guardian:node24.14.1-trivy0.77.0
+    environment:
+      SCAN_WORKERS: "1"
+      TRIVY_MODE: ${TRIVY_MODE:-local}
+      TRIVY_SERVERS: ${TRIVY_SERVERS:-}
+      TRIVY_TOKEN: ${TRIVY_TOKEN:-}
+      TRIVY_SKIP_DB_UPDATE: "true"
+      TRIVY_SKIP_JAVA_DB_UPDATE: "true"
+      NODE_OPTIONS: "--max-old-space-size=64"
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    mem_limit: 200000000
+    memswap_limit: 200000000
+    ports:
+      - "${APP_PORT:-3000}:3000"
+    volumes:
+      - app-data:/app/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/health"]
+      interval: 5s
+      timeout: 3s
+      start_period: 30s
+      retries: 12
+
+  disk-full:
+    extends:
+      service: app
+    profiles: ["verification"]
+    tmpfs:
+      - /tmp:rw,size=1048576
+
+  trivy-server:
+    image: aquasec/trivy:0.77.0
+    profiles: ["server"]
+    command: ["server", "--listen", "0.0.0.0:4954"]
+    environment:
+      TRIVY_TOKEN: ${TRIVY_TOKEN:-}
+    volumes:
+      - trivy-cache:/root/.cache/trivy
+
+volumes:
+  app-data:
+  trivy-cache:
