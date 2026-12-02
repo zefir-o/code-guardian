@@ -78,17 +78,22 @@ Invalid configuration stops startup with a descriptive error. Logs are structure
 
 ## Processing and architecture
 
-- `src/controller/`: Fastify routes, validation, authentication, and probes.
-- `src/service/`: transport-agnostic submission and result queries.
-- `src/worker/`: bounded worker pool and clone → scan → parse → store pipeline.
-- `src/scanner/`: scanner abstraction, local execution, and Trivy server pool.
-- `src/persistence/`: repository interface and Prisma implementation.
-- `src/domain/`: job status and vulnerability types.
-- `src/config/`: validated environment configuration and logging.
+- `src/domain/`: job and finding types, GitHub repository acceptance, and CRITICAL validation/filtering policy.
+- `src/service/`: transport-independent submission, query, lifecycle, readiness, and report-processing use cases.
+- `src/service/ports/`: tool-independent APIs for jobs, findings, audit, transactions, scanning, availability, cloning, workspaces, report reading, web lifecycle, logging, and ID generation.
+- `src/worker/`: bounded generic worker pool and pipeline orchestration using service contracts.
+- `src/controller/`: Fastify routes, HTTP validation/authentication, probes, response streaming, and the `WebServer` implementation.
+- `src/infrastructure/`: Prisma/SQLite, Trivy, Git, Node filesystem/subprocess, `stream-json`, and Pino adapters.
+- `src/config/`: validated environment configuration.
+- `src/index.ts`: the composition root that selects and wires concrete implementations.
+
+Domain and service code do not import transport or infrastructure implementations. Job metadata, findings, and audit have separate APIs; state changes and their audit events commit in one Prisma transaction through `ScanUnitOfWork`. Worker scheduling depends on `ScannerAvailability`, not the Trivy server pool.
 
 Each job uses `os.tmpdir()/code-guardian/<scanId>/`. The pipeline checks free disk space before cloning, uses a shallow non-interactive Git clone, gives Trivy a 15-minute timeout, and removes the whole workspace in `finally` on success or failure. Clone and scanner commands use argument arrays with no shell.
 
-The parser consumes `Results[].Vulnerabilities[]` incrementally. It creates a `stream-json` `streamArray` for each nested vulnerability array, retains one vulnerability object at a time, filters `Severity === "CRITICAL"`, and writes batches of 500. It never calls `fs.readFile` or `JSON.parse` on report content.
+The report reader consumes `Results[].Vulnerabilities[]` incrementally with `stream-json` and applies backpressure to object delivery. The application report service performs domain filtering for `Severity === "CRITICAL"` and writes batches of 500. It never calls `fs.readFile` or `JSON.parse` on report content.
+
+Status polls read only job metadata. Finished responses retrieve findings in stable cursor pages of 500 and stream the existing full `criticalVulnerabilities` JSON array incrementally, without creating an all-findings array in the service or Fastify. A storage failure after streaming starts aborts the response; clients must reject truncated JSON rather than accepting partial findings.
 
 The `jobs` table is the durable queue. Startup marks stale `Scanning` jobs `Failed` with `service restarted`; unfinished `Queued` jobs remain claimable. Every state transition is appended to `job_events`. SIGTERM and SIGINT stop new work, cleanly fail active subprocess work, preserve queued jobs, close HTTP, and disconnect the database. On Windows, operating-system process termination does not deliver Node signal handlers in the same way as Unix; use the service manager's graceful-stop integration when deploying there.
 
@@ -125,14 +130,14 @@ Trivy server traffic contains repository vulnerability data. Trivy does not prov
 
 ## 500 MiB memory self-test
 
-Generate a deterministic Trivy-shaped report (525 MiB in this example), then run the built parser with a 150 MiB old-space limit:
+Generate a deterministic Trivy-shaped report (525 MiB in this example), then run the built report-processing path with a 150 MiB old-space limit:
 
 ```sh
 npm run generate-fixture -- tmp/trivy-fixture.json 525
 node --max-old-space-size=150 dist/index.js --self-test tmp/trivy-fixture.json
 ```
 
-The generator streams its output to disk. The self-test uses the production `parseReport` stage, creates a Finished job with the stored findings, and logs finding counts and `process.memoryUsage()`. It uses the normal local database, so run it in a development environment. Confirm the logged severity count and inspect the job through `GET /api/scan/:scanId` if desired. A passing small fixture is not a substitute for this check.
+The generator streams its output to disk. The self-test uses the production `StreamJsonReportReader` and `ReportProcessingService`, creates a Finished job with the stored findings, and compares parsed and persisted totals using `FindingStore.count()` rather than loading findings. It logs finding counts and `process.memoryUsage()`. It uses the normal local database, so run it in a development environment. Confirm the logged count and inspect the job through `GET /api/scan/:scanId` if desired. A passing small fixture is not a substitute for this check.
 
 To inspect dependency advisories and scan this repository itself:
 
@@ -143,4 +148,4 @@ trivy fs .
 
 ## Operational limits and future work
 
-This deliverable is a single-instance service. SQLite write locking and its claim semantics are not intended for multiple replicas; use PostgreSQL with database row locking before scaling horizontally. Result pagination, React, GraphQL, Docker Compose memory limits, and per-scan container sandboxing are future work. For production hardening, run as an unprivileged user with a read-only root filesystem and consider gVisor or seccomp for scanner isolation.
+This deliverable is a single-instance service. SQLite write locking and its claim semantics are not intended for multiple replicas; use PostgreSQL with database row locking before scaling horizontally. Public result pagination, React, GraphQL, Docker Compose memory limits, and per-scan container sandboxing are future work. Finished responses already use internal cursor pages for bounded memory without changing the public API. For production hardening, run as an unprivileged user with a read-only root filesystem and consider gVisor or seccomp for scanner isolation.

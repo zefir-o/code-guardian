@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import type { Logger } from "pino";
+import type { Logger } from "../../service/ports/logger.js";
 
 export interface CommandOptions {
   command: string;
@@ -21,7 +21,7 @@ function appendBounded(current: string, chunk: Buffer): string {
 export async function runCommand(options: CommandOptions): Promise<void> {
   const log = options.logger;
   const metadata = { scanId: options.scanId, action: options.action, command: options.command };
-  log.info(metadata, "external command started");
+  log.info("external command started", metadata);
 
   await new Promise<void>((resolve, reject) => {
     const child = spawn(options.command, [...options.args], {
@@ -92,5 +92,5 @@ export async function runCommand(options: CommandOptions): Promise<void> {
     });
   });
 
-  log.info(metadata, "external command completed");
+  log.info("external command completed", metadata);
 }

@@ -8,3 +8,7 @@ export interface ScanInput {
 export interface Scanner {
   scan(input: ScanInput): Promise<void>;
 }
+
+export interface ScannerAvailability {
+  waitUntilAvailable(signal?: AbortSignal): Promise<void>;
+}

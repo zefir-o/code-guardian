@@ -1,15 +1,25 @@
 import { PrismaClient } from "@prisma/client";
-import type { FastifyInstance } from "fastify";
+import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { loadConfig } from "./config/env.js";
-import { createLogger } from "./config/logger.js";
-import { buildHttpServer } from "./controller/http-server.js";
-import { PrismaScanRepository } from "./persistence/prisma-scan-repository.js";
-import { recoverInterruptedJobs } from "./persistence/startup-recovery.js";
-import { LocalTrivyScanner } from "./scanner/local-trivy-scanner.js";
-import type { Scanner } from "./scanner/scanner.js";
-import { TrivyServerPool } from "./scanner/server-pool.js";
-import { ServerTrivyScanner } from "./scanner/server-trivy-scanner.js";
+import { FastifyWebServer } from "./controller/http-server.js";
+import { NodeWorkspaceManager } from "./infrastructure/filesystem/node-workspace-manager.js";
+import { GitRepositoryCloner } from "./infrastructure/git/git-repository-cloner.js";
+import { createPinoLogger, PinoLogger } from "./infrastructure/logging/pino-logger.js";
+import { PrismaFindingStore } from "./infrastructure/persistence/prisma-finding-store.js";
+import { PrismaJobStore } from "./infrastructure/persistence/prisma-job-store.js";
+import { PrismaUnitOfWork } from "./infrastructure/persistence/prisma-unit-of-work.js";
+import { StreamJsonReportReader } from "./infrastructure/report/stream-json-report-reader.js";
+import { LocalTrivyScanner } from "./infrastructure/scanner/local-trivy-scanner.js";
+import { AlwaysAvailableScanner, TrivyServerAvailability } from "./infrastructure/scanner/scanner-availability.js";
+import { TrivyServerPool } from "./infrastructure/scanner/server-pool.js";
+import { ServerTrivyScanner } from "./infrastructure/scanner/server-trivy-scanner.js";
+import type { Logger } from "./service/ports/logger.js";
+import type { Scanner, ScannerAvailability } from "./service/ports/scanner.js";
+import type { WebServer } from "./service/ports/web-server.js";
+import { ReadinessService } from "./service/readiness-service.js";
+import { ReportProcessingService } from "./service/report-processing.js";
+import { ScanLifecycle } from "./service/scan-lifecycle.js";
 import { ScanService } from "./service/scan-service.js";
 import { ScanPipeline } from "./worker/scan-pipeline.js";
 import { runFixtureSelfTest } from "./worker/self-test.js";
@@ -17,17 +27,27 @@ import { WorkerPool } from "./worker/worker-pool.js";
 
 export async function main(): Promise<void> {
   const config = loadConfig();
-  const logger = createLogger(config.logLevel);
+  const fastifyLogger = createPinoLogger(config.logLevel);
+  const logger: Logger = new PinoLogger(fastifyLogger);
   const prisma = new PrismaClient();
-  const repository = new PrismaScanRepository(prisma);
-  await recoverInterruptedJobs(repository, logger);
+  const jobs = new PrismaJobStore(prisma);
+  const findings = new PrismaFindingStore(prisma);
+  const unitOfWork = new PrismaUnitOfWork(prisma);
+  const lifecycle = new ScanLifecycle(unitOfWork);
+  const service = new ScanService(jobs, findings, unitOfWork, logger, randomUUID);
+  const reportReader = new StreamJsonReportReader();
+  const reports = new ReportProcessingService(reportReader, findings, logger);
+  const recovered = await lifecycle.recoverInterruptedJobs();
+  if (recovered > 0) {
+    logger.warn("marked interrupted scans as failed after restart", { recovered });
+  }
 
   const selfTestIndex = process.argv.indexOf("--self-test");
   if (selfTestIndex >= 0) {
     const report = process.argv[selfTestIndex + 1];
     if (!report) throw new Error("--self-test requires a Trivy JSON report path");
     try {
-      await runFixtureSelfTest(resolve(report), repository, logger);
+      await runFixtureSelfTest(resolve(report), service, lifecycle, reports, findings, logger);
     } finally {
       await prisma.$disconnect();
     }
@@ -36,43 +56,47 @@ export async function main(): Promise<void> {
 
   let serverPool: TrivyServerPool | undefined;
   let workers: WorkerPool | undefined;
-  let app: FastifyInstance | undefined;
+  let app: WebServer | undefined;
   try {
     let scanner: Scanner;
+    let availability: ScannerAvailability;
     if (config.trivyMode === "server") {
       serverPool = new TrivyServerPool(config.trivyServers, logger);
       await serverPool.start();
       scanner = new ServerTrivyScanner(serverPool, logger, config.trivyToken);
+      availability = new TrivyServerAvailability(serverPool);
     } else {
       scanner = new LocalTrivyScanner(logger);
+      availability = new AlwaysAvailableScanner();
     }
 
-    const pipeline = new ScanPipeline(repository, scanner, logger);
-    workers = new WorkerPool(config.scanWorkers, repository, pipeline, logger, serverPool);
-    const service = new ScanService(repository, logger);
-    app = await buildHttpServer({
+    const workspaces = new NodeWorkspaceManager();
+    const cloner = new GitRepositoryCloner(logger);
+    const pipeline = new ScanPipeline(lifecycle, scanner, workspaces, cloner, reports, logger);
+    workers = new WorkerPool(config.scanWorkers, lifecycle, pipeline, logger, availability);
+    const readiness = new ReadinessService(jobs, () => workers?.acceptingWork ?? false);
+    app = new FastifyWebServer({
       service,
-      repository,
-      logger,
+      readiness,
+      logger: fastifyLogger,
       apiToken: config.apiToken,
-      acceptingWork: () => workers?.acceptingWork ?? false,
     });
     workers.start();
-    await app.listen({ host: "0.0.0.0", port: config.port });
-    logger.info({ port: config.port, workers: config.scanWorkers }, "Code Guardian is ready");
+    await app.listen(config.port);
+    logger.info("Code Guardian is ready", { port: config.port, workers: config.scanWorkers });
 
     let shuttingDown = false;
     const shutdown = (signal: string): void => {
       if (shuttingDown) return;
       shuttingDown = true;
       void (async () => {
-        logger.info({ signal }, "graceful shutdown started");
+        logger.info("graceful shutdown started", { signal });
         await Promise.all([workers?.stop(), app?.close()]);
         serverPool?.stop();
         await prisma.$disconnect();
         logger.info("graceful shutdown completed");
       })().catch((error: unknown) => {
-        logger.error({ error: error instanceof Error ? error.message : String(error) }, "shutdown failed");
+        logger.error("shutdown failed", { error: error instanceof Error ? error.message : String(error) });
         process.exitCode = 1;
       });
     };

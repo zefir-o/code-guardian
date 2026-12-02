@@ -1,31 +1,31 @@
-import { randomUUID } from "node:crypto";
-import type { Logger } from "pino";
-import type { ScanRepository } from "../persistence/scan-repository.js";
-import { parseReport } from "./parse-report.js";
+import type { FindingStore } from "../service/ports/finding-store.js";
+import type { Logger } from "../service/ports/logger.js";
+import type { ReportProcessingService } from "../service/report-processing.js";
+import type { ScanLifecycle } from "../service/scan-lifecycle.js";
+import type { ScanService } from "../service/scan-service.js";
 
 export async function runFixtureSelfTest(
   reportPath: string,
-  repository: ScanRepository,
+  service: ScanService,
+  lifecycle: ScanLifecycle,
+  reports: ReportProcessingService,
+  findings: FindingStore,
   logger: Logger,
 ): Promise<void> {
-  const id = randomUUID();
-  await repository.createJob({ id, repositoryUrl: "https://github.com/fixture/local" });
-  const job = await repository.claimQueuedJob();
+  const { scanId } = await service.submitScan("https://github.com/fixture/local");
+  const job = await lifecycle.claimQueuedJob();
   if (!job) throw new Error("could not claim fixture self-test job");
   try {
-    const stored = await parseReport({ scanId: id, reportPath }, repository, logger);
-    await repository.transitionStatus(id, "Finished");
-    const finished = await repository.getJob(id);
-    if (!finished || finished.vulnerabilities.length !== stored) {
-      throw new Error("stored finding count does not match parsed finding count");
+    const stored = await reports.process(scanId, reportPath);
+    await lifecycle.transitionStatus(scanId, "Finished");
+    const persisted = await findings.count(scanId);
+    if (persisted !== stored) {
+      throw new Error(`stored finding count does not match parsed finding count: ${persisted} != ${stored}`);
     }
-    logger.info(
-      { scanId: id, stored, memory: process.memoryUsage() },
-      "fixture memory self-test completed",
-    );
+    logger.info("fixture memory self-test completed", { scanId, stored, memory: process.memoryUsage() });
   } catch (error) {
-    await repository.transitionStatus(
-      id,
+    await lifecycle.transitionStatus(
+      scanId,
       "Failed",
       error instanceof Error ? error.message : String(error),
     );

@@ -18,7 +18,3 @@ export interface ScanJob {
   createdAt: Date;
   updatedAt: Date;
 }
-
-export interface ScanJobWithFindings extends ScanJob {
-  vulnerabilities: CriticalVulnerability[];
-}

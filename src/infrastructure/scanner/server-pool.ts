@@ -1,4 +1,4 @@
-import type { Logger } from "pino";
+import type { Logger } from "../../service/ports/logger.js";
 
 interface ServerState {
   url: string;
@@ -129,10 +129,9 @@ export class TrivyServerPool {
         versions.set(server.updatedAt ?? "", urls);
       }
       if (versions.size > 1) {
-        this.logger.warn(
-          { databaseVersions: Object.fromEntries(versions) },
-          "Trivy vulnerability database UpdatedAt drift detected",
-        );
+        this.logger.warn("Trivy vulnerability database UpdatedAt drift detected", {
+          databaseVersions: Object.fromEntries(versions),
+        });
       }
     } finally {
       this.probing = false;
@@ -150,7 +149,7 @@ export class TrivyServerPool {
       if (!isVersionResponse(body)) {
         server.healthy = false;
         server.updatedAt = undefined;
-        this.logger.warn({ server: server.url }, "Trivy server vulnerability database is not ready");
+        this.logger.warn("Trivy server vulnerability database is not ready", { server: server.url });
         return;
       }
       server.healthy = true;
@@ -158,10 +157,10 @@ export class TrivyServerPool {
     } catch (error) {
       server.healthy = false;
       server.updatedAt = undefined;
-      this.logger.warn(
-        { server: server.url, error: error instanceof Error ? error.message : String(error) },
-        "Trivy server health probe failed",
-      );
+      this.logger.warn("Trivy server health probe failed", {
+        server: server.url,
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
   }
 

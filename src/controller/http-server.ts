@@ -1,18 +1,18 @@
 import helmet from "@fastify/helmet";
-import Fastify, { type FastifyBaseLogger } from "fastify";
-import type { ScanRepository } from "../persistence/scan-repository.js";
+import Fastify, { type FastifyBaseLogger, type FastifyInstance } from "fastify";
+import type { WebServer } from "../service/ports/web-server.js";
+import type { ReadinessService } from "../service/readiness-service.js";
 import type { ScanService } from "../service/scan-service.js";
 import { registerScanController } from "./scan-controller.js";
 
 interface HttpServerOptions {
   service: ScanService;
-  repository: ScanRepository;
+  readiness: ReadinessService;
   logger: FastifyBaseLogger;
   apiToken?: string;
-  acceptingWork: () => boolean;
 }
 
-export async function buildHttpServer(options: HttpServerOptions) {
+export async function buildHttpServer(options: HttpServerOptions): Promise<FastifyInstance> {
   const app = Fastify({ loggerInstance: options.logger });
   await app.register(helmet);
 
@@ -25,14 +25,24 @@ export async function buildHttpServer(options: HttpServerOptions) {
 
   app.get("/health", async () => ({ status: "ok" }));
   app.get("/ready", async (request, reply) => {
-    if (!options.acceptingWork()) return reply.code(503).send({ status: "not ready" });
-    try {
-      await options.repository.ping();
-      return { status: "ready" };
-    } catch {
-      return reply.code(503).send({ status: "not ready" });
-    }
+    if (!(await options.readiness.isReady())) return reply.code(503).send({ status: "not ready" });
+    return { status: "ready" };
   });
   registerScanController(app, options.service);
   return app;
+}
+
+export class FastifyWebServer implements WebServer {
+  private app: FastifyInstance | undefined;
+
+  constructor(private readonly options: HttpServerOptions) {}
+
+  async listen(port: number): Promise<void> {
+    this.app = await buildHttpServer(this.options);
+    await this.app.listen({ host: "0.0.0.0", port });
+  }
+
+  async close(): Promise<void> {
+    if (this.app) await this.app.close();
+  }
 }

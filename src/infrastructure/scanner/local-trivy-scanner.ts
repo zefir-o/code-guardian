@@ -1,7 +1,7 @@
 import { stat } from "node:fs/promises";
-import type { Logger } from "pino";
+import type { Logger } from "../../service/ports/logger.js";
+import type { ScanInput, Scanner } from "../../service/ports/scanner.js";
 import { runCommand } from "../process/run-command.js";
-import type { ScanInput, Scanner } from "./scanner.js";
 
 export const TRIVY_TIMEOUT_MS = 15 * 60 * 1000;
 

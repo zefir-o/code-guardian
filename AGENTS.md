@@ -18,7 +18,7 @@ The authoritative assignment details are in `docs/Backend - Gadi .pdf`.
 
 ## Current directory layout
 
-- `src/`: application code, separated into `controller/`, `service/`, `worker/`, `scanner/`, `persistence/`, `domain/`, `config/`, and shared process execution.
+- `src/`: application code separated into `controller/`, `service/` (including `ports/`), `worker/`, `infrastructure/` (persistence, scanner, filesystem, Git, report, logging, and process adapters), `domain/`, and `config/`; `src/index.ts` is the composition root.
 - `prisma/`: SQLite schema and migrations for jobs, vulnerabilities, and job events.
 - `scripts/generate-fixture.ts`: streaming generator for Trivy-shaped reports of a configurable size.
 - `README.md`: installation, configuration, API, server-pool, and memory self-test instructions.
@@ -101,10 +101,11 @@ The self-test creates a Finished job in the local development database and logs 
 
 The implementation uses Node.js 20+ ESM, TypeScript `strict` with `noUncheckedIndexedAccess`, `.js` import specifiers in TypeScript source, and constructor/function injection. Follow these existing conventions:
 
-- **Clean architecture is the primary goal** (see Project overview). Keep the dependency direction clean: `controller` → `service` → domain abstractions; infrastructure details (DB client, subprocess spawning, filesystem) stay behind interfaces in lower layers and are injected, never imported directly by upper layers.
-- Preserve the controller/service/worker separation rather than placing cloning, scanning, parsing, and HTTP handling in one module.
+- **Clean architecture is the primary goal** (see Project overview). Domain and service code must not import controller or infrastructure implementations. Application-owned contracts live in `src/service/ports/`; Prisma, Trivy, Fastify, Pino, filesystem, subprocess, and `stream-json` implementations stay in outer adapters. Only `src/index.ts` selects concrete implementations.
+- Preserve controller/service/worker separation. Workers coordinate use cases and ports without Trivy-specific scheduling; business policy belongs in domain/service code.
+- Keep `JobStore`, `FindingStore`, and `AuditTrail` cohesive and use `ScanUnitOfWork` for atomic job-state/audit transitions.
 - Use TypeScript interfaces for API and vulnerability data and avoid `any`.
-- Keep memory use bounded by streaming Trivy output; never load or parse the complete report at once.
+- Keep memory use bounded by streaming Trivy output; never load or parse the complete report at once. Status polls read metadata only, finished findings use cursor pages and incremental JSON output, and the self-test compares counts without loading findings.
 - Keep the asynchronous API contract and exact status values stable.
 - Make temporary-repository and report-file cleanup reliable, including when processing fails.
 - Surface scanner and filesystem failures as failed jobs rather than leaving jobs indefinitely queued or scanning.

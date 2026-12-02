@@ -38,34 +38,60 @@ brief required versus what we decided.
 
 ## Layering (GraphQL-ready)
 
-> **Note:** the architecture style here is requirement-driven — the brief
-> explicitly asks for controller/service/worker separation, and that graded
-> constraint dictates the layered shape. In a production setting, better
-> fits exist for this kind of workload (e.g. event-driven job processing on
-> a real message broker, or a fuller hexagonal/ports-and-adapters split once
-> multiple transports and backends are needed). We deliberately adopt the
-> required layering in its leanest form (plain interfaces + constructor
-> injection, no DI framework or DTO-mapping layers), while the scan pipeline
-> inside the worker layer follows a pipes-and-filters shape (clone → scan →
-> parse → filter → store as composable streaming stages).
+> **Note:** the architecture style is requirement-driven — the brief explicitly
+> asks for controller/service/worker separation. We use plain application-owned
+> interfaces plus constructor injection, without a DI framework or DTO-mapping
+> ceremony. The worker pipeline composes clone → scan → read → filter → store
+> stages, while all external technologies sit behind ports and adapters.
 
-- `controller/` (Fastify adapters) → `service/` (transport-agnostic
-  `ScanService.submitScan(url)` / `getScan(scanId)`) → `worker/` (pipeline).
-- A future GraphQL API (Bonus B) becomes resolvers calling the same service
-  layer; nothing below the transport changes.
+- `domain/` owns job/finding types, GitHub repository acceptance, and CRITICAL
+  validation/filtering. It has no outward dependencies.
+- `service/` owns submission, queries, lifecycle, readiness, and report
+  processing. `service/ports/` defines tool-independent APIs for jobs,
+  findings, audit, transactions, scanner execution/availability, cloning,
+  workspaces, report reading, web lifecycle, logging, and ID generation.
+- `worker/` contains only generic scheduling and pipeline orchestration; it
+  depends on service use cases and ports, never Trivy or persistence adapters.
+- `controller/` contains the Fastify web implementation and maps typed
+  application errors to HTTP responses.
+- `infrastructure/` contains Prisma/SQLite, Trivy, Git, Node
+  filesystem/subprocess, `stream-json`, and Pino implementations.
+- `src/index.ts` is the only composition root that selects concrete adapters.
+- A future GraphQL API becomes resolvers calling the same service layer;
+  nothing below the transport changes.
+
+## HIGH architecture issues resolved
+
+These entries preserve the reviewed defects and the decisions that corrected
+them; they are no longer accepted implementation behavior.
+
+- **Unbounded result reads.** The former repository loaded every finding on
+  every poll, and the self-test loaded all findings to count them. Now
+  `JobStore` reads only metadata, `FindingStore` reads stable cursor pages of
+  500, Fastify streams the unchanged full-list JSON representation with
+  backpressure, and the self-test uses `FindingStore.count()`. Public API
+  pagination remains unnecessary for this internal memory boundary.
+- **Incomplete layer APIs and infrastructure isolation.** Filesystem,
+  streaming, scanner availability, audit, logging, and web lifecycle now have
+  application-owned contracts. Repository and CRITICAL policies live in the
+  domain, state changes and audit writes share a transactional unit of work,
+  workers have no Trivy dependency, and concrete selection is centralized in
+  `src/index.ts`.
 
 ## Persistence
 
 - **SQLite via Prisma**, DB file at `./data/code-guardian.db`, migrations
-  committed. Access goes through a repository interface so PostgreSQL can be
-  swapped in later (required for multi-replica scaling; SQLite cannot do
-  `SKIP LOCKED`-style job claiming).
+  committed. `JobStore`, `FindingStore`, and `AuditTrail` are separate
+  application-owned APIs with Prisma adapters. `ScanUnitOfWork` supplies
+  transaction-bound job and audit stores so every state change and its event
+  commit or roll back together. PostgreSQL can replace SQLite later (required
+  for multi-replica scaling; SQLite cannot do `SKIP LOCKED`-style claiming).
 - **`jobs` table is the queue.** Restart recovery: jobs left in `Scanning` at
   startup are marked `Failed` ("service restarted"); `Queued` jobs resume
-  automatically.
-- **`vulnerabilities` table** — CRITICAL findings, streamed from the parser
-  and written in batches of ~500 rows so memory stays bounded even if the
-  CRITICAL subset is itself huge (an edge case the brief does not address).
+  automatically. Metadata queries never join or map findings.
+- **`vulnerabilities` table** — CRITICAL findings, streamed from the report
+  reader and written in batches of 500. Reads use stable ascending numeric-ID
+  cursors, at most 500 rows per page, plus a separate count operation.
 - **`job_events` table** — persisted audit trail of every state transition.
 - Single app instance only; multi-replica deployment is documented future
   work (needs DB job-claiming + PostgreSQL).
@@ -89,9 +115,10 @@ brief required versus what we decided.
     `trivy fs --server <url>` as a client. The clone and the JSON report stay
     local to the worker; only vulnerability matching happens server-side
     (verified against Trivy client/server docs).
-- **Severity filtering is done in Node** (stream-json), not via Trivy's
-  `--severity` flag — the brief's "filter and store only CRITICAL" step is
-  the graded exercise.
+- **Severity filtering is application policy.** The `stream-json` adapter only
+  navigates and streams vulnerability values; the domain validates and selects
+  exact `CRITICAL` findings, and `ReportProcessingService` batches and stores
+  them. Trivy's `--severity` flag is not used.
 - **Server pool health:** a background prober checks every configured server
   every 30 s — `/healthz` (liveness) and `/version` (readiness: vulnerability
   DB downloaded, since `/healthz` alone can pass on a cold server). Only
@@ -117,9 +144,14 @@ brief required versus what we decided.
 
 ## Pipeline, memory, cleanup
 
-- `stream-json` with `streamArray` — object-by-object over
-  `Results[].Vulnerabilities[]`. Never `fs.readFile`/`JSON.parse` on results
-  (pass/fail criterion).
+- `StreamJsonReportReader` uses `stream-json` with `streamArray` over
+  `Results[].Vulnerabilities[]`, yielding one object at a time with
+  backpressure. Never `fs.readFile`/`JSON.parse` on results (pass/fail).
+- `ReportProcessingService` applies domain CRITICAL filtering and writes
+  bounded 500-item batches. Status polls load metadata only; finished results
+  use 500-row cursor pages and incremental Fastify JSON output. If a storage
+  read fails after response streaming begins, the response is aborted rather
+  than presented as a complete result.
 - Each scan gets a workspace `os.tmpdir()/code-guardian/<scanId>/`; clone and
   JSON report live there and are deleted in a `finally` block on **every**
   outcome — success, Trivy failure, clone failure, disk-full, parse error.
@@ -155,9 +187,11 @@ brief required versus what we decided.
 - `scripts/generate-fixture.ts` fabricates a 500 MB+ Trivy-shaped JSON (a
   real NodeGoat scan is far too small to exercise the OOM requirement — the
   brief assumes 500 MB but provides no such asset).
-- README documents the self-test:
-  `node --max-old-space-size=150 dist/index.js` plus the fixture-based
-  parse-stage test.
+- README documents `npm run generate-fixture -- tmp/trivy-fixture.json 525`
+  followed by
+  `node --max-old-space-size=150 dist/index.js --self-test tmp/trivy-fixture.json`.
+  The self-test uses production report processing and compares parsed and
+  persisted counts without reading the finding collection.
 
 ## Micro-defaults
 

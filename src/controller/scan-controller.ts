@@ -1,5 +1,7 @@
 import type { FastifyInstance } from "fastify";
-import type { ScanService } from "../service/scan-service.js";
+import { Readable } from "node:stream";
+import { InvalidRepositoryUrlError } from "../service/errors.js";
+import type { FinishedScanResult, ScanService } from "../service/scan-service.js";
 
 interface SubmitBody {
   repositoryUrl: string;
@@ -9,23 +11,25 @@ interface ScanParams {
   scanId: string;
 }
 
-type UrlValidation = { repositoryUrl: string } | { error: string };
-
-function validateGithubUrl(value: string): UrlValidation {
-  try {
-    const url = new URL(value);
-    if (url.protocol !== "https:") return { error: "repositoryUrl must use https" };
-    if (url.hostname !== "github.com") return { error: "repositoryUrl host must be github.com" };
-    if (url.username || url.password) return { error: "repositoryUrl must not contain credentials" };
-    if (url.search || url.hash) return { error: "repositoryUrl must not contain a query or fragment" };
-    const segments = url.pathname.split("/").filter(Boolean);
-    if (segments.length !== 2 || segments.some((segment) => segment === "." || segment === "..")) {
-      return { error: "repositoryUrl must have the form https://github.com/<owner>/<repo>" };
+function finishedResponse(app: FastifyInstance, scan: FinishedScanResult): Readable {
+  async function* chunks(): AsyncGenerator<string> {
+    yield `{"scanId":${JSON.stringify(scan.scanId)},"status":"Finished","criticalVulnerabilities":[`;
+    let first = true;
+    try {
+      for await (const finding of scan.criticalVulnerabilities) {
+        yield `${first ? "" : ","}${JSON.stringify(finding)}`;
+        first = false;
+      }
+    } catch (error) {
+      app.log.error(
+        { scanId: scan.scanId, error: error instanceof Error ? error.message : String(error) },
+        "finished scan response stream failed",
+      );
+      throw error;
     }
-    return { repositoryUrl: url.toString() };
-  } catch {
-    return { error: "repositoryUrl must be a valid URL" };
+    yield "]}";
   }
+  return Readable.from(chunks());
 }
 
 export function registerScanController(app: FastifyInstance, service: ScanService): void {
@@ -42,12 +46,15 @@ export function registerScanController(app: FastifyInstance, service: ScanServic
       },
     },
     async (request, reply) => {
-      const validation = validateGithubUrl(request.body.repositoryUrl);
-      if ("error" in validation) {
-        return reply.code(400).send({ error: validation.error });
+      try {
+        const submission = await service.submitScan(request.body.repositoryUrl);
+        return reply.code(202).send(submission);
+      } catch (error) {
+        if (error instanceof InvalidRepositoryUrlError) {
+          return reply.code(400).send({ error: error.message });
+        }
+        throw error;
       }
-      const submission = await service.submitScan(validation.repositoryUrl);
-      return reply.code(202).send(submission);
     },
   );
 
@@ -65,6 +72,9 @@ export function registerScanController(app: FastifyInstance, service: ScanServic
     async (request, reply) => {
       const scan = await service.getScan(request.params.scanId);
       if (!scan) return reply.code(404).send({ error: "scan not found" });
+      if (scan.status === "Finished") {
+        return reply.type("application/json; charset=utf-8").send(finishedResponse(app, scan));
+      }
       return reply.send(scan);
     },
   );

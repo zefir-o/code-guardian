@@ -1,8 +1,8 @@
-import type { Logger } from "pino";
+import type { Logger } from "../../service/ports/logger.js";
+import type { ScanInput, Scanner } from "../../service/ports/scanner.js";
 import { runCommand } from "../process/run-command.js";
 import { TRIVY_TIMEOUT_MS } from "./local-trivy-scanner.js";
 import type { ServerLease, TrivyServerPool } from "./server-pool.js";
-import type { ScanInput, Scanner } from "./scanner.js";
 
 export class ServerTrivyScanner implements Scanner {
   constructor(
