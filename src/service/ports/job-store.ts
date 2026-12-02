@@ -1,9 +1,13 @@
-import type { ScanJob, ScanStatus } from "../../domain/scan.js";
+import type { ScanFailure, ScanJob, ScanStatus } from "../../domain/scan.js";
 
 export interface CreateJobInput {
   id: string;
   repositoryUrl: string;
 }
+
+export type JobStatusUpdate =
+  | { status: Exclude<ScanStatus, "Failed"> }
+  | { status: "Failed"; failure: ScanFailure };
 
 export interface JobStore {
   createJob(input: CreateJobInput): Promise<ScanJob>;
@@ -12,8 +16,7 @@ export interface JobStore {
   listByStatus(status: ScanStatus): Promise<ScanJob[]>;
   updateStatus(
     id: string,
-    status: ScanStatus,
-    error?: string,
+    update: JobStatusUpdate,
     expectedStatus?: ScanStatus,
   ): Promise<ScanJob | undefined>;
   ping(): Promise<void>;

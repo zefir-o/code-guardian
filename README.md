@@ -53,7 +53,13 @@ Poll the result:
 curl http://localhost:3000/api/scan/<uuid>
 ```
 
-The status is exactly one of `Queued`, `Scanning`, `Finished`, or `Failed`. Failed results include `error`. Finished results include `criticalVulnerabilities`; every finding has `VulnerabilityID`, `PkgName`, `InstalledVersion`, `FixedVersion`, `Title`, and `Severity`.
+The status is exactly one of `Queued`, `Scanning`, `Finished`, or `Failed`. Failed results include a stable `errorCode` and human-readable `error`, for example:
+
+```json
+{"scanId":"<uuid>","status":"Failed","errorCode":"CLONE_TIMEOUT","error":"repository clone timed out after 300000 ms"}
+```
+
+The failure codes are `CLONE_TIMEOUT`, `CLONE_FAILED`, `SCAN_TIMEOUT`, `SCAN_FAILED`, `REPORT_PROCESSING_FAILED`, `WORKSPACE_PREPARATION_FAILED`, `WORKSPACE_CLEANUP_FAILED`, `SCAN_ABORTED`, `SERVICE_RESTARTED`, and `SELF_TEST_FAILED`. Non-failed results omit both failure fields. Finished results include `criticalVulnerabilities`; every finding has `VulnerabilityID`, `PkgName`, `InstalledVersion`, `FixedVersion`, `Title`, and `Severity`.
 
 Other endpoints:
 
@@ -137,7 +143,9 @@ npm run generate-fixture -- tmp/trivy-fixture.json 525
 node --max-old-space-size=150 dist/index.js --self-test tmp/trivy-fixture.json
 ```
 
-The generator streams its output to disk. The self-test uses the production `StreamJsonReportReader` and `ReportProcessingService`, creates a Finished job with the stored findings, and compares parsed and persisted totals using `FindingStore.count()` rather than loading findings. It logs finding counts and `process.memoryUsage()`. It uses the normal local database, so run it in a development environment. Confirm the logged count and inspect the job through `GET /api/scan/:scanId` if desired. A passing small fixture is not a substitute for this check.
+The generator streams its output to disk. The self-test uses the production `StreamJsonReportReader` and `ReportProcessingService`, creates a Finished job with the stored findings, and compares parsed and persisted totals using `FindingStore.count()` rather than loading findings. It logs finding counts and `process.memoryUsage()`.
+
+The self-test applies the committed migrations to a new temporary SQLite database and claims only its fixture job by ID. It does not open, recover, or modify the normal application database. The temporary database is deleted after both successful and failed checks, so its job cannot be inspected through the server afterward. The commands above require no additional database environment setup. A passing small fixture is not a substitute for this check.
 
 To inspect dependency advisories and scan this repository itself:
 

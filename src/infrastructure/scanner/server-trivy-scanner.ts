@@ -2,6 +2,7 @@ import type { Logger } from "../../service/ports/logger.js";
 import type { ScanInput, Scanner } from "../../service/ports/scanner.js";
 import { runCommand } from "../process/run-command.js";
 import { TRIVY_TIMEOUT_MS } from "./local-trivy-scanner.js";
+import { translateScannerCommandError } from "./scanner-failure.js";
 import type { ServerLease, TrivyServerPool } from "./server-pool.js";
 
 export class ServerTrivyScanner implements Scanner {
@@ -14,29 +15,33 @@ export class ServerTrivyScanner implements Scanner {
   ) {}
 
   async scan(input: ScanInput): Promise<void> {
-    const lease: ServerLease = await this.pool.acquire(input.signal);
     try {
-      await runCommand({
-        command: this.executable,
-        args: [
-          "fs",
-          "--server",
-          lease.url,
-          "--format",
-          "json",
-          "--output",
-          input.reportPath,
-          input.sourceDir,
-        ],
-        action: "trivy server scan",
-        scanId: input.scanId,
-        timeoutMs: this.timeoutMs,
-        signal: input.signal,
-        env: this.token ? { TRIVY_TOKEN: this.token } : undefined,
-        logger: this.logger,
-      });
-    } finally {
-      lease.release();
+      const lease: ServerLease = await this.pool.acquire(input.signal);
+      try {
+        await runCommand({
+          command: this.executable,
+          args: [
+            "fs",
+            "--server",
+            lease.url,
+            "--format",
+            "json",
+            "--output",
+            input.reportPath,
+            input.sourceDir,
+          ],
+          action: "trivy server scan",
+          scanId: input.scanId,
+          timeoutMs: this.timeoutMs,
+          signal: input.signal,
+          env: this.token ? { TRIVY_TOKEN: this.token } : undefined,
+          logger: this.logger,
+        });
+      } finally {
+        lease.release();
+      }
+    } catch (error) {
+      translateScannerCommandError(error);
     }
   }
 }

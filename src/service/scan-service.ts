@@ -1,5 +1,5 @@
 import { validateGithubRepositoryUrl } from "../domain/repository-url.js";
-import type { CriticalVulnerability, ScanStatus } from "../domain/scan.js";
+import type { CriticalVulnerability, ScanErrorCode, ScanStatus } from "../domain/scan.js";
 import { InvalidRepositoryUrlError } from "./errors.js";
 import type { FindingStore } from "./ports/finding-store.js";
 import type { IdGenerator } from "./ports/id-generator.js";
@@ -17,6 +17,7 @@ export interface ScanSubmission {
 export interface ScanMetadataResult {
   scanId: string;
   status: Exclude<ScanStatus, "Finished">;
+  errorCode?: ScanErrorCode;
   error?: string;
 }
 
@@ -58,6 +59,7 @@ export class ScanService {
     return {
       scanId: job.id,
       status: job.status,
+      ...(job.status === "Failed" && job.errorCode ? { errorCode: job.errorCode } : {}),
       ...(job.status === "Failed" && job.error ? { error: job.error } : {}),
     };
   }

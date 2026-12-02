@@ -13,22 +13,24 @@ export async function runFixtureSelfTest(
   logger: Logger,
 ): Promise<void> {
   const { scanId } = await service.submitScan("https://github.com/fixture/local");
-  const job = await lifecycle.claimQueuedJob();
+  const job = await lifecycle.claimQueuedJobById(scanId);
   if (!job) throw new Error("could not claim fixture self-test job");
   try {
     const stored = await reports.process(scanId, reportPath);
-    await lifecycle.transitionStatus(scanId, "Finished");
+    await lifecycle.transitionStatus(scanId, { status: "Finished" });
     const persisted = await findings.count(scanId);
     if (persisted !== stored) {
       throw new Error(`stored finding count does not match parsed finding count: ${persisted} != ${stored}`);
     }
     logger.info("fixture memory self-test completed", { scanId, stored, memory: process.memoryUsage() });
   } catch (error) {
-    await lifecycle.transitionStatus(
-      scanId,
-      "Failed",
-      error instanceof Error ? error.message : String(error),
-    );
+    await lifecycle.transitionStatus(scanId, {
+      status: "Failed",
+      failure: {
+        code: "SELF_TEST_FAILED",
+        message: error instanceof Error ? error.message : String(error),
+      },
+    });
     throw error;
   }
 }

@@ -11,6 +11,7 @@ model Job {
   id              String         @id
   repositoryUrl   String
   status          String         @default("Queued")
+  errorCode       String?
   error           String?
   createdAt       DateTime       @default(now())
   updatedAt       DateTime       @updatedAt

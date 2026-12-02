@@ -1,6 +1,6 @@
 import type { Job } from "@prisma/client";
-import type { ScanJob, ScanStatus } from "../../domain/scan.js";
-import type { CreateJobInput, JobStore } from "../../service/ports/job-store.js";
+import type { ScanErrorCode, ScanJob, ScanStatus } from "../../domain/scan.js";
+import type { CreateJobInput, JobStatusUpdate, JobStore } from "../../service/ports/job-store.js";
 import type { PrismaStoreClient } from "./prisma-store-client.js";
 
 function toScanJob(job: Job): ScanJob {
@@ -8,6 +8,7 @@ function toScanJob(job: Job): ScanJob {
     id: job.id,
     repositoryUrl: job.repositoryUrl,
     status: job.status as ScanStatus,
+    errorCode: job.errorCode as ScanErrorCode | null,
     error: job.error,
     createdAt: job.createdAt,
     updatedAt: job.updatedAt,
@@ -44,13 +45,17 @@ export class PrismaJobStore implements JobStore {
 
   async updateStatus(
     id: string,
-    status: ScanStatus,
-    error?: string,
+    update: JobStatusUpdate,
     expectedStatus?: ScanStatus,
   ): Promise<ScanJob | undefined> {
+    const failure = update.status === "Failed" ? update.failure : undefined;
     const updated = await this.prisma.job.updateMany({
       where: { id, ...(expectedStatus ? { status: expectedStatus } : {}) },
-      data: { status, error: error ?? null },
+      data: {
+        status: update.status,
+        errorCode: failure?.code ?? null,
+        error: failure?.message ?? null,
+      },
     });
     if (updated.count !== 1) return undefined;
     const job = await this.prisma.job.findUniqueOrThrow({ where: { id } });

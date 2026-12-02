@@ -14,6 +14,19 @@ export interface CommandOptions {
 
 const OUTPUT_LIMIT = 64 * 1024;
 
+export type CommandFailureReason = "timeout" | "aborted" | "spawn" | "exit";
+
+export class CommandExecutionError extends Error {
+  constructor(
+    message: string,
+    readonly reason: CommandFailureReason,
+    options?: ErrorOptions,
+  ) {
+    super(message, options);
+    this.name = "CommandExecutionError";
+  }
+}
+
 function appendBounded(current: string, chunk: Buffer): string {
   return (current + chunk.toString("utf8")).slice(-OUTPUT_LIMIT);
 }
@@ -69,7 +82,13 @@ export async function runCommand(options: CommandOptions): Promise<void> {
       clearTimeout(timeout);
       if (forceKillTimer) clearTimeout(forceKillTimer);
       options.signal?.removeEventListener("abort", onAbort);
-      reject(new Error(`failed to start ${options.command}: ${error.message}`, { cause: error }));
+      reject(
+        new CommandExecutionError(
+          `failed to start ${options.command}: ${error.message}`,
+          "spawn",
+          { cause: error },
+        ),
+      );
     });
     child.once("close", (code, terminationSignal) => {
       clearTimeout(timeout);
@@ -77,13 +96,16 @@ export async function runCommand(options: CommandOptions): Promise<void> {
       options.signal?.removeEventListener("abort", onAbort);
       const details = stderr.trim() || stdout.trim();
       if (timedOut) {
-        reject(new Error(`${options.action} timed out after ${options.timeoutMs} ms`));
+        reject(
+          new CommandExecutionError(`${options.action} timed out after ${options.timeoutMs} ms`, "timeout"),
+        );
       } else if (aborted) {
-        reject(new Error(`${options.action} aborted`));
+        reject(new CommandExecutionError(`${options.action} aborted`, "aborted"));
       } else if (code !== 0) {
         reject(
-          new Error(
+          new CommandExecutionError(
             `${options.action} failed (exit ${code ?? terminationSignal ?? "unknown"})${details ? `: ${details}` : ""}`,
+            "exit",
           ),
         );
       } else {

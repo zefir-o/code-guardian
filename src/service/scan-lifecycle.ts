@@ -1,4 +1,5 @@
-import type { ScanJob, ScanStatus } from "../domain/scan.js";
+import type { ScanJob } from "../domain/scan.js";
+import type { JobStatusUpdate } from "./ports/job-store.js";
 import type { ScanUnitOfWork } from "./ports/unit-of-work.js";
 
 export class ScanLifecycle {
@@ -8,18 +9,33 @@ export class ScanLifecycle {
     return this.unitOfWork.run(async ({ jobs, audit }) => {
       const queued = await jobs.findNextQueued();
       if (!queued) return undefined;
-      const claimed = await jobs.updateStatus(queued.id, "Scanning", undefined, "Queued");
+      const claimed = await jobs.updateStatus(queued.id, { status: "Scanning" }, "Queued");
       if (!claimed) return undefined;
       await audit.record({ scanId: claimed.id, status: "Scanning" });
       return claimed;
     });
   }
 
-  async transitionStatus(id: string, status: ScanStatus, error?: string): Promise<void> {
+  async claimQueuedJobById(id: string): Promise<ScanJob | undefined> {
+    return this.unitOfWork.run(async ({ jobs, audit }) => {
+      const queued = await jobs.getJob(id);
+      if (queued?.status !== "Queued") return undefined;
+      const claimed = await jobs.updateStatus(id, { status: "Scanning" }, "Queued");
+      if (!claimed) return undefined;
+      await audit.record({ scanId: claimed.id, status: "Scanning" });
+      return claimed;
+    });
+  }
+
+  async transitionStatus(id: string, update: JobStatusUpdate): Promise<void> {
     await this.unitOfWork.run(async ({ jobs, audit }) => {
-      const updated = await jobs.updateStatus(id, status, error);
+      const updated = await jobs.updateStatus(id, update);
       if (!updated) throw new Error(`scan job not found: ${id}`);
-      await audit.record({ scanId: id, status, error });
+      await audit.record({
+        scanId: id,
+        status: update.status,
+        error: update.status === "Failed" ? update.failure.message : undefined,
+      });
     });
   }
 
@@ -27,9 +43,10 @@ export class ScanLifecycle {
     return this.unitOfWork.run(async ({ jobs, audit }) => {
       const stale = await jobs.listByStatus("Scanning");
       for (const job of stale) {
-        const updated = await jobs.updateStatus(job.id, "Failed", "service restarted", "Scanning");
+        const failure = { code: "SERVICE_RESTARTED", message: "service restarted" } as const;
+        const updated = await jobs.updateStatus(job.id, { status: "Failed", failure }, "Scanning");
         if (!updated) continue;
-        await audit.record({ scanId: job.id, status: "Failed", error: "service restarted" });
+        await audit.record({ scanId: job.id, status: "Failed", error: failure.message });
       }
       return stale.length;
     });
