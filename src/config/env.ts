@@ -1,0 +1,84 @@
+export type TrivyMode = "local" | "server";
+
+export interface AppConfig {
+  port: number;
+  apiToken?: string;
+  scanWorkers: number;
+  trivyMode: TrivyMode;
+  trivyServers: string[];
+  trivyToken?: string;
+  logLevel: string;
+}
+
+const LOG_LEVELS = new Set(["fatal", "error", "warn", "info", "debug", "trace", "silent"]);
+
+function parseInteger(
+  value: string | undefined,
+  name: string,
+  defaultValue: number,
+  minimum: number,
+  maximum: number,
+  errors: string[],
+): number {
+  if (value === undefined || value.trim() === "") {
+    return defaultValue;
+  }
+
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < minimum || parsed > maximum) {
+    errors.push(`${name} must be an integer between ${minimum} and ${maximum}`);
+    return defaultValue;
+  }
+  return parsed;
+}
+
+function parseServers(value: string | undefined, errors: string[]): string[] {
+  if (value === undefined || value.trim() === "") {
+    return [];
+  }
+
+  const servers = value.split(",").map((entry) => entry.trim()).filter(Boolean);
+  for (const server of servers) {
+    try {
+      const url = new URL(server);
+      if (url.protocol !== "http:" && url.protocol !== "https:") {
+        errors.push(`TRIVY_SERVERS entry must use http or https: ${server}`);
+      }
+    } catch {
+      errors.push(`TRIVY_SERVERS entry is not a valid URL: ${server}`);
+    }
+  }
+  return [...new Set(servers)];
+}
+
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
+  const errors: string[] = [];
+  const port = parseInteger(env.PORT, "PORT", 3000, 1, 65535, errors);
+  const scanWorkers = parseInteger(env.SCAN_WORKERS, "SCAN_WORKERS", 2, 1, 64, errors);
+  const trivyMode = env.TRIVY_MODE ?? "local";
+  if (trivyMode !== "local" && trivyMode !== "server") {
+    errors.push('TRIVY_MODE must be either "local" or "server"');
+  }
+  const trivyServers = parseServers(env.TRIVY_SERVERS, errors);
+  if (trivyMode === "server" && trivyServers.length === 0) {
+    errors.push("TRIVY_SERVERS is required when TRIVY_MODE=server");
+  }
+  const logLevel = env.LOG_LEVEL ?? "info";
+  if (!LOG_LEVELS.has(logLevel)) {
+    errors.push(`LOG_LEVEL must be one of: ${[...LOG_LEVELS].join(", ")}`);
+  }
+
+  if (errors.length > 0) {
+    throw new Error(errors.join("; "));
+  }
+
+  return {
+    port,
+    scanWorkers,
+    trivyMode: trivyMode as TrivyMode,
+    trivyServers,
+    logLevel,
+    ...(env.API_TOKEN ? { apiToken: env.API_TOKEN } : {}),
+    ...(env.TRIVY_TOKEN ? { trivyToken: env.TRIVY_TOKEN } : {}),
+  };
+}

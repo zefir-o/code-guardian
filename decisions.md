@@ -38,6 +38,17 @@ brief required versus what we decided.
 
 ## Layering (GraphQL-ready)
 
+> **Note:** the architecture style here is requirement-driven — the brief
+> explicitly asks for controller/service/worker separation, and that graded
+> constraint dictates the layered shape. In a production setting, better
+> fits exist for this kind of workload (e.g. event-driven job processing on
+> a real message broker, or a fuller hexagonal/ports-and-adapters split once
+> multiple transports and backends are needed). We deliberately adopt the
+> required layering in its leanest form (plain interfaces + constructor
+> injection, no DI framework or DTO-mapping layers), while the scan pipeline
+> inside the worker layer follows a pipes-and-filters shape (clone → scan →
+> parse → filter → store as composable streaming stages).
+
 - `controller/` (Fastify adapters) → `service/` (transport-agnostic
   `ScanService.submitScan(url)` / `getScan(scanId)`) → `worker/` (pipeline).
 - A future GraphQL API (Bonus B) becomes resolvers calling the same service

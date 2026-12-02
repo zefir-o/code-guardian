@@ -1,0 +1,49 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = "file:../data/code-guardian.db"
+}
+
+model Job {
+  id              String         @id
+  repositoryUrl   String
+  status          String         @default("Queued")
+  error           String?
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+  vulnerabilities Vulnerability[]
+  events          JobEvent[]
+
+  @@index([status, createdAt])
+  @@map("jobs")
+}
+
+model Vulnerability {
+  id               Int     @id @default(autoincrement())
+  jobId            String
+  VulnerabilityID  String
+  PkgName          String
+  InstalledVersion String
+  FixedVersion     String?
+  Title            String?
+  Severity         String
+  job              Job     @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  @@index([jobId])
+  @@map("vulnerabilities")
+}
+
+model JobEvent {
+  id        Int      @id @default(autoincrement())
+  jobId     String
+  status    String
+  error     String?
+  createdAt DateTime @default(now())
+  job       Job      @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  @@index([jobId, createdAt])
+  @@map("job_events")
+}

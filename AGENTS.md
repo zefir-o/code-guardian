@@ -6,12 +6,23 @@ This directory contains the brief for a technical home assignment named **"Code 
 
 The assignment's target repository is a GitHub fork of **OWASP NodeGoat**. The service must accept a GitHub repository URL, scan a clone of that repository with Trivy, and retain only vulnerabilities whose severity is `CRITICAL`. The design must remain viable in a constrained runtime such as a Kubernetes pod with 256 MB RAM and must handle Trivy JSON output of 500 MB or more.
 
-**Current implementation status:** no application implementation is present. There is no `package.json`, lockfile, `tsconfig.json`, source directory, test suite, README, Dockerfile, or Compose file in this directory, and it is not currently a Git repository. Do not describe endpoints, build scripts, or tests as existing until they are added.
+**Main goals (in priority order):**
+
+1. **Clean architecture (PRIMARY GOAL).** The codebase must demonstrate clear separation of concerns with well-defined layers (controller / service / worker), dependency direction pointing inward (controllers depend on services, services on domain abstractions, never the reverse), and no business logic leaking into transport or infrastructure code. Every reviewer must be able to see at a glance which layer owns which responsibility. When forced to choose between a shortcut and architectural clarity, choose clarity.
+2. Memory efficiency under the streaming constraint (pass/fail for the assignment).
+3. Robust error handling, type safety, and observability.
+
+**Current implementation status:** the core backend is implemented in strict ESM TypeScript with Fastify, Prisma/SQLite, Trivy local and server modes, a bounded worker pool, streaming CRITICAL-only report processing, durable job events, restart recovery, structured logging, graceful shutdown, and a 500 MiB+ fixture self-test. `README.md`, the npm lockfile, and committed Prisma migrations are present. There is no persistent automated test suite, Dockerfile, or Compose file.
 
 The authoritative assignment details are in `docs/Backend - Gadi .pdf`.
 
 ## Current directory layout
 
+- `src/`: application code, separated into `controller/`, `service/`, `worker/`, `scanner/`, `persistence/`, `domain/`, `config/`, and shared process execution.
+- `prisma/`: SQLite schema and migrations for jobs, vulnerabilities, and job events.
+- `scripts/generate-fixture.ts`: streaming generator for Trivy-shaped reports of a configurable size.
+- `README.md`: installation, configuration, API, server-pool, and memory self-test instructions.
+- `package.json`, `package-lock.json`, `tsconfig.json`: Node.js dependencies, scripts, and strict ESM TypeScript configuration.
 - `docs/Backend - Gadi .pdf`: assignment objectives, API contract, constraints, evaluation criteria, self-test, and submission requirements.
 - `decisions.md`: the agreed design for the service (scope, API contract, layering, persistence, scanner modes, worker pool, security, observability, verification), including assumptions and trade-offs made where the brief is ambiguous. Implementation must follow it.
 
@@ -66,20 +77,31 @@ These are bonuses, not current components. The REST endpoints above are the base
 
 ## Build and run
 
-There are currently no dependency-install, build, start, lint, format, or test commands because no application manifest or source code exists. Do not invent commands such as `npm install` or `npm run build` until the corresponding scripts and lockfile are added.
-
-The assignment's post-build memory-check command is:
+Install, migrate, build, and run with:
 
 ```sh
-node --max-old-space-size=150 dist/index.js
+npm ci
+npm run prisma:deploy
+npm run build
+npm start
 ```
 
-`dist/index.js` does not exist yet; this command becomes applicable only after an implementation with that entry point has been built.
+Other available commands are `npm run dev`, `npm run prisma:generate`, and `npm run generate-fixture -- <output-path> <size-in-MiB>`. No lint, formatter, or persistent test-runner script is configured.
+
+Generate a large fixture and run the post-build memory check with:
+
+```sh
+npm run generate-fixture -- tmp/trivy-fixture.json 525
+node --max-old-space-size=150 dist/index.js --self-test tmp/trivy-fixture.json
+```
+
+The self-test creates a Finished job in the local development database and logs finding counts and memory usage.
 
 ## Development conventions
 
-Only conventions stated or directly implied by the assignment can currently be established:
+The implementation uses Node.js 20+ ESM, TypeScript `strict` with `noUncheckedIndexedAccess`, `.js` import specifiers in TypeScript source, and constructor/function injection. Follow these existing conventions:
 
+- **Clean architecture is the primary goal** (see Project overview). Keep the dependency direction clean: `controller` → `service` → domain abstractions; infrastructure details (DB client, subprocess spawning, filesystem) stay behind interfaces in lower layers and are injected, never imported directly by upper layers.
 - Preserve the controller/service/worker separation rather than placing cloning, scanning, parsing, and HTTP handling in one module.
 - Use TypeScript interfaces for API and vulnerability data and avoid `any`.
 - Keep memory use bounded by streaming Trivy output; never load or parse the complete report at once.
@@ -88,19 +110,18 @@ Only conventions stated or directly implied by the assignment can currently be e
 - Surface scanner and filesystem failures as failed jobs rather than leaving jobs indefinitely queued or scanning.
 - Keep optional frontend, GraphQL, and Docker work separate from the required backend path.
 
-No formatter, linter, naming convention, module system, directory naming scheme, or code-comment standard is configured in the current directory. Match the implementation's own configuration once it exists rather than assuming one now.
+No formatter or linter is configured. Match the existing naming and code style, and run `npm run build` after changes.
 
 ## Testing and verification
 
-No tests or test runner are currently present. The assignment's primary verification is behavioral and memory-focused:
+No persistent test suite or test runner is configured. The README-documented fixture self-test and behavioral checks are the primary verification:
 
-1. Run the built server with a strict heap using `node --max-old-space-size=150 dist/index.js`.
-2. Exercise a scan whose Trivy JSON output is at least 500 MB.
-3. Verify that submission returns immediately with `Queued` and a `scanId`, and that status transitions remain observable through the status endpoint.
-4. Verify that processing completes without loading the entire result into memory and returns only `CRITICAL` vulnerabilities.
-5. Verify removal of both the temporary clone and Trivy JSON file, including after scanner or filesystem failures.
-6. Exercise Trivy failure and disk-full behavior and confirm that the job becomes `Failed` with appropriate error handling.
-7. If the Docker bonus is implemented, also verify streaming under the Compose `mem_limit: 200m` setting.
+1. Generate at least a 500 MiB report and run the built self-test with `node --max-old-space-size=150 dist/index.js --self-test <report>`.
+2. Exercise a real scan through the API and confirm submission returns immediately with `Queued` and a `scanId`.
+3. Verify processing completes without loading the entire result into memory and returns only `CRITICAL` vulnerabilities.
+4. Verify removal of both the temporary clone and Trivy JSON file, including after scanner or filesystem failures.
+5. Exercise Trivy failure and disk-full behavior and confirm that the job becomes `Failed` with appropriate error handling.
+6. If the Docker bonus is implemented, also verify streaming under the Compose `mem_limit: 200m` setting.
 
 For the optional React client, verify submission, two-second polling, and result display after `Finished`. Passing a small-report test alone is not evidence that the out-of-memory requirement is satisfied.
 
@@ -112,6 +133,8 @@ For the optional React client, verify submission, two-second polling, and result
 
 ## Delivery and deployment expectations
 
-The assignment requires submission as a public GitHub repository with a `README.md` explaining how to run the service. Neither that repository nor the README exists in the current directory.
+The assignment requires submission as a public GitHub repository. `README.md` now documents local installation, configuration, API use, Trivy server pools, and the memory self-test; no public remote has been configured by the implementation work.
+
+There is no implemented deployment process. The constrained Kubernetes pod is a runtime assumption for design and testing, not an included Kubernetes manifest. Docker Compose with a 200 MB application memory limit is optional bonus work; it should not be documented as existing deployment infrastructure until added.
 
 There is no implemented deployment process. The constrained Kubernetes pod is a runtime assumption for design and testing, not an included Kubernetes manifest. Docker Compose with a 200 MB application memory limit is optional bonus work; it should not be documented as existing deployment infrastructure until added.

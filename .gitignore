@@ -13,6 +13,9 @@ dist/
 # Test coverage
 coverage/
 
+# Local database
+/data/
+
 # Temp scan artifacts (Trivy reports, clones)
 tmp/
 
