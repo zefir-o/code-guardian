@@ -1,0 +1,128 @@
+# PDF Extraction: `docs/Backend - Gadi .pdf`
+
+Extraction via `pdftotext -layout` was complete (small document, ~4 pages).
+
+---
+
+## Full transcribed text (by section)
+
+### Header
+> **Technical Home Assignment: The "Code Guardian" Service**
+> Role: Senior Backend Engineer. Focus: Memory Management (OOM), Streams, System Architecture
+
+### The Objective
+> You are building a high-performance backend service that wraps the Trivy security scanner. Your challenge is to architect a solution that can process massive security reports without crashing the server, even when running under strict memory constraints.
+
+### The Setup
+1. **Target:** Fork OWASP NodeGoat to your GitHub.
+2. **Tooling:** Install Trivy locally (or use Docker).
+3. **The Constraint (Crucial):** You must assume your service runs in a constrained environment (e.g., a small K8s pod with 256MB RAM). **Rule:** You are forbidden from using `fs.readFile` or `JSON.parse` on the scan results. You must demonstrate how to handle large data sets efficiently.
+
+### Core Requirements (The "Must Haves")
+
+**1. The "Scan" Endpoint (Async Architecture)**
+- **Endpoint:** `POST /api/scan` (REST)
+- **Input:** GitHub Repository URL.
+- **Behavior:**
+  - **Non-Blocking:** This endpoint must not wait for the scan to finish.
+  - **Response:** Immediately return a `scanId` and a status of `Queued`.
+  - **Background Job:** Trigger the scan process in the background.
+
+**2. The Engine & Memory Challenge (The OOM Test)**
+
+Logic:
+1. Clone the repository to a temporary folder.
+2. Run Trivy and output the results to a JSON file. *(Note: For this test, assume the JSON output is Huge (500MB+).)*
+3. **The Requirement:** Use Node.js Streams (e.g., `stream-json` or `bfj`) to read and parse the file line-by-line (or object-by-object).
+4. **Extraction:** Filter and store only the vulnerabilities with `Severity: "CRITICAL"`.
+5. **Cleanup:** Ensure the repo and the JSON file are deleted after processing.
+
+**3. The "Status" Endpoint**
+- **Endpoint:** `GET /api/scan/:scanId`
+- **Response:** Return the current status (`Queued`, `Scanning`, `Finished`, `Failed`) and the list of Critical vulnerabilities if finished.
+
+### Bonus Challenges
+> These are optional. Do them only if you have time/interest to show off.
+
+**Bonus A: Frontend Simulation** — Create a very simple React APP that:
+1. Takes a Repo URL and clicks "Start".
+2. Polls the status endpoint every 2 seconds.
+3. Displays the results when the status is `Finished`.
+
+**Bonus B: GraphQL API** — Instead of REST, implement the API using GraphQL.
+Schema Example:
+```graphql
+type Scan { id: ID!, status: String!, criticalVulnerabilities: [Vulnerability] }
+```
+
+**Bonus C: Docker with Memory Limits** — Provide a `docker-compose.yml` that limits the container memory:
+```yaml
+services:
+  app:
+    mem_limit: 200m   # Verify your stream logic actually works!
+```
+
+### Evaluation Criteria
+> We will review your code based on these priorities:
+1. **Memory Efficiency (Pass/Fail):**
+   - **Fail:** Loading the entire JSON file into a variable.
+   - **Pass:** Using a Stream pipeline to process data chunks.
+2. **Architecture:** Clean separation of concerns (Controller vs Service vs Worker).
+3. **Error Handling:** What happens if Trivy fails? What if the disk is full?
+4. **Type Safety:** Proper use of TypeScript interfaces (avoiding `any`).
+
+### How to Self-Test (The "OOM" Check)
+> To ensure your code passes our review, try running your server with a strict heap limit:
+> ```sh
+> # Force Node.js to crash if you use too much memory
+> node --max-old-space-size=150 dist/index.js
+> ```
+> If your code uses `fs.readFile`, it will crash. If you use Streams correctly, it will run smoothly.
+
+### Submission
+- Provide a link to a public GitHub repository.
+- Include a README.md with instructions on how to run it.
+
+(Footer repeated per page: "ox.security | 488 Madison Ave., Suite 1103, New York, NY 10022".)
+
+---
+
+## Explicit requirements inventory
+
+1. Fork **OWASP NodeGoat** to your own GitHub (the scan target).
+2. Use **Trivy** (local install or Docker) as the scanner.
+3. **Never** use `fs.readFile` or `JSON.parse` on scan results.
+4. `POST /api/scan` (REST), input = GitHub repo URL.
+5. POST must be non-blocking: immediately return `scanId` + status `Queued`.
+6. Scan runs as a background job.
+7. Pipeline: clone repo to temp folder → run Trivy writing JSON to a file → stream-parse (streams, e.g. `stream-json`/`bfj`, line-by-line or object-by-object) → keep only `Severity: "CRITICAL"` → delete repo and JSON file.
+8. `GET /api/scan/:scanId` returns status (one of `Queued`, `Scanning`, `Finished`, `Failed`) plus the critical-vulnerability list when finished.
+9. Architecture: Controller / Service / Worker separation.
+10. TypeScript with proper interfaces, no `any`.
+11. Handle Trivy failure and disk-full scenarios.
+12. Self-test must survive `node --max-old-space-size=150 dist/index.js`.
+13. Submit a public GitHub repo with a README containing run instructions.
+14. Bonuses (optional): React poller (2s interval); GraphQL instead of REST; docker-compose with `mem_limit: 200m`.
+
+---
+
+## Ambiguities / underspecified points in the text itself
+
+- **"Forbidden from JSON.parse" vs. stream parsers:** stream-json/bfj internally tokenize; the ban is clearly on whole-document `JSON.parse`, but a strict reading ("forbidden from using ... JSON.parse on the scan results") could be argued either way. The intent is bounded memory, stated elsewhere.
+- **500MB is an assumption, not a test asset:** "assume the JSON output is Huge (500MB+)" — a real NodeGoat Trivy scan produces far less. The document never says how to obtain/generate a 500MB report for the self-test.
+- **Heap vs. pod memory mismatch:** K8s pod = 256MB RAM, self-test heap = 150MB, Docker bonus = 200m. Three different numbers with no explanation of how they relate (150MB heap leaves ~100MB for native/other in a 256MB pod, but that's unstated).
+- **"Store" is undefined:** "Filter and **store** only the vulnerabilities with Severity CRITICAL" — in-memory map? Database? File? Persistence across restarts is never specified. For a 500MB report, even the CRITICAL subset could exceed memory; no guidance on that edge case.
+- **Vulnerability shape undefined:** No fields specified for the returned vulnerability objects (ID? PackageName? Severity only?). The GraphQL example references a `Vulnerability` type that is never defined.
+- **Status model gaps:**
+  - No state for "Cloning" — clone presumably folds into `Scanning`, unstated.
+  - `Failed` semantics undefined: no error message field mentioned in the REST response, though error handling is an evaluation criterion.
+  - Unknown `scanId` behavior (404? `Failed`?) unspecified.
+  - Concurrency unspecified: parallel scans? queue depth? one worker?
+- **POST response details:** HTTP status code (200 vs 202), response body shape, and scanId format (UUID?) all unspecified. Input validation/error for a bad URL is not mentioned (and URL-to-shell-injection safety is never raised).
+- **Trivy invocation unspecified:** Which Trivy command/flags (`trivy fs`? `trivy repo`? scanners, severity filters)? Since Trivy itself can filter by severity, whether pre-filtering by Trivy is allowed or the filtering must happen in Node is unstated (the text implies Node-side filtering: "Filter and store only...").
+- **Cleanup on failure:** "Ensure the repo and the JSON file are deleted after processing" — does "after processing" include failure paths? Evaluation criteria mention disk-full handling, implying yes, but it's not explicit.
+- **"line-by-line (or object-by-object)"** is loose phrasing — Trivy JSON is a single document, not NDJSON; the parenthetical hedges between two quite different parsing strategies.
+- **Bonus B says "Instead of REST"** — so GraphQL replaces the REST contract, but the REST endpoints are core "must haves"; unclear whether implementing GraphQL waives the REST requirement or is expected alongside.
+- **Bonus C memory check:** `mem_limit: 200m` constrains the whole container (Node + Trivy child process, which itself can use significant memory), but the doc doesn't acknowledge that Trivy runs inside that same limit.
+- **README/run instructions:** "how to run it" — Trivy installation prerequisite, Node version, etc. are all left to the author.
+- **No explicit deadline, language-version pins, framework choice (Express/Fastify/etc.), or test requirements** beyond the behavioral OOM check. 
