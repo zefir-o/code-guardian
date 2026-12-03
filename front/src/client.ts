@@ -6,9 +6,30 @@ const REQUEST_TIMEOUT_MS = 10_000;
 export class HttpError extends Error {
   readonly name = "HttpError";
 
-  constructor(message: string, readonly status: number) {
+  constructor(message: string, readonly status: number, readonly retryAfterMs?: number) {
     super(message);
   }
+}
+
+const MAX_RETRY_AFTER_MS = 2_147_483_647;
+
+function retryAfterMilliseconds(response: Response): number | undefined {
+  const value = response.headers.get("Retry-After")?.trim();
+  if (!value) return undefined;
+
+  let delay: number;
+  if (/^\d+$/.test(value)) {
+    const seconds = Number(value);
+    if (!Number.isSafeInteger(seconds)) return undefined;
+    delay = seconds * 1000;
+  } else {
+    const date = Date.parse(value);
+    if (!Number.isFinite(date)) return undefined;
+    delay = date - Date.now();
+  }
+
+  if (!Number.isFinite(delay)) return undefined;
+  return Math.min(MAX_RETRY_AFTER_MS, Math.max(0, delay));
 }
 
 class RequestTimeoutError extends Error {
@@ -44,7 +65,13 @@ async function request<T>(
   const timer = window.setTimeout(() => controller.abort(new RequestTimeoutError()), REQUEST_TIMEOUT_MS);
   try {
     const response = await fetch(input, { ...init, signal: controller.signal });
-    if (!response.ok) throw new HttpError(await responseError(response, controller.signal), response.status);
+    if (!response.ok) {
+      throw new HttpError(
+        await responseError(response, controller.signal),
+        response.status,
+        response.status === 429 ? retryAfterMilliseconds(response) : undefined,
+      );
+    }
     const body: unknown = await response
       .json()
       .catch(() => {

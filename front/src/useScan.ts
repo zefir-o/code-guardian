@@ -17,7 +17,9 @@ function isAbortError(error: unknown): boolean {
 
 function isRetryable(error: unknown): boolean {
   if (error instanceof ResponseValidationError) return false;
-  if (error instanceof HttpError) return error.status === 404 || error.status >= 500;
+  if (error instanceof HttpError) {
+    return error.status === 404 || error.status === 408 || error.status === 429 || error.status >= 500;
+  }
   return true;
 }
 
@@ -73,7 +75,6 @@ export function useScan() {
         try {
           const nextScan = await getScan(scanId, controller.signal, { limit: FINDING_PAGE_SIZE });
           if (controller.signal.aborted) return;
-          setSubmissionError(null);
           setStatusErrors((current) => withoutKey(current, scanId));
           setRetryRequired((current) => withoutKey(current, scanId));
           setScans((current) => current.map((entry) => (
@@ -86,10 +87,13 @@ export function useScan() {
           const retryDelay = RETRY_DELAYS_MS[retryCount];
           if (retryDelay !== undefined && isRetryable(error)) {
             retryCount += 1;
-            delay = retryDelay;
+            const retryAfterMs = error instanceof HttpError && error.status === 429
+              ? error.retryAfterMs
+              : undefined;
+            delay = retryAfterMs === undefined ? retryDelay : Math.max(retryDelay, retryAfterMs);
             setStatusErrors((current) => ({
               ...current,
-              [scanId]: `Status update failed: ${errorMessage(error)} Retrying in ${retryDelay / 1000} seconds.`,
+              [scanId]: `Status update failed: ${errorMessage(error)} Retrying in ${delay / 1000} seconds.`,
             }));
           } else {
             setStatusErrors((current) => ({
@@ -129,6 +133,15 @@ export function useScan() {
     };
   }, []);
 
+  const selectScan = useCallback((scanId: string) => {
+    findingController.current?.abort();
+    findingController.current = null;
+    setSelectedScanId(scanId);
+    setSubmissionError(null);
+    setFindingError(null);
+    setLoadingMore(false);
+  }, []);
+
   const startScan = useCallback(async (repositoryUrl: string) => {
     const normalizedUrl = repositoryUrl.trim();
     if (!normalizedUrl) return;
@@ -150,7 +163,7 @@ export function useScan() {
           { repositoryUrl: normalizedUrl, scan: submission },
           ...current.filter((entry) => entry.scan.scanId !== submission.scanId),
         ]);
-        setSelectedScanId(submission.scanId);
+        selectScan(submission.scanId);
         setStatusErrors((current) => withoutKey(current, submission.scanId));
         setRetryRequired((current) => withoutKey(current, submission.scanId));
       }
@@ -164,16 +177,7 @@ export function useScan() {
         setSubmitting(false);
       }
     }
-  }, []);
-
-  const selectScan = useCallback((scanId: string) => {
-    findingController.current?.abort();
-    findingController.current = null;
-    setSelectedScanId(scanId);
-    setSubmissionError(null);
-    setFindingError(null);
-    setLoadingMore(false);
-  }, []);
+  }, [selectScan]);
 
   const loadMoreFindings = useCallback(async () => {
     if (selectedScan?.status !== "Finished" || !selectedScan.nextCursor || findingController.current) return;
@@ -235,7 +239,7 @@ export function useScan() {
     findingError,
     submitting,
     loadingMore,
-    canRetry: selectedScanId ? retryRequired[selectedScanId] ?? false : false,
+    canRetry: !submissionError && (selectedScanId ? retryRequired[selectedScanId] ?? false : false),
     startScan,
     selectScan,
     retryScan,

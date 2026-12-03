@@ -408,6 +408,7 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "View scan scan-1" }));
     expect(screen.getByText("CVE-1")).toBeInTheDocument();
     expect(screen.queryByText("CVE-2")).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Critical vulnerabilities (1)" })).not.toHaveFocus();
 
     fireEvent.click(screen.getByRole("button", { name: "View scan scan-2" }));
     expect(screen.queryByText("CVE-1")).not.toBeInTheDocument();
@@ -416,5 +417,201 @@ describe("App", () => {
     await advanceTime(2000);
     expect(screen.getByText("CVE-2")).toBeInTheDocument();
     expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
+
+  it("keeps a submission error when an older scan polls successfully", async () => {
+    vi.useFakeTimers();
+    let resolvePoll: ((response: Response) => void) | undefined;
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ scanId: "scan-1", status: "Queued" }))
+      .mockImplementationOnce(() => new Promise<Response>((resolve) => {
+        resolvePoll = resolve;
+      }))
+      .mockResolvedValueOnce(jsonResponse({ error: "Repository URL is invalid" }, 400));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<App />);
+    submitRepository("https://github.com/owner/first");
+    await flushRequests();
+    await advanceTime(2000);
+
+    submitRepository("https://github.com/owner/invalid");
+    await flushRequests();
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not start scan: Repository URL is invalid");
+
+    await act(async () => {
+      resolvePoll!(jsonResponse({ scanId: "scan-1", status: "Scanning" }));
+      await Promise.resolve();
+    });
+
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not start scan: Repository URL is invalid");
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not offer polling Retry while a submission error is displayed", async () => {
+    vi.useFakeTimers();
+    mockFetch(
+      jsonResponse({ scanId: "scan-1", status: "Queued" }),
+      jsonResponse({ error: "unauthorized" }, 401),
+      jsonResponse({ error: "Repository URL is invalid" }, 400),
+    );
+    render(<App />);
+    submitRepository("https://github.com/owner/first");
+    await flushRequests();
+    await advanceTime(2000);
+    expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+
+    submitRepository("https://github.com/owner/invalid");
+    await flushRequests();
+
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not start scan: Repository URL is invalid");
+    expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+  });
+
+  it("cancels pagination started during submission when the new scan is selected", async () => {
+    vi.useFakeTimers();
+    let resolveSubmission: ((response: Response) => void) | undefined;
+    let pageSignal: AbortSignal | null | undefined;
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ scanId: "scan-1", status: "Queued" }))
+      .mockResolvedValueOnce(finished([finding("CVE-1")], "41"))
+      .mockImplementationOnce(() => new Promise<Response>((resolve) => {
+        resolveSubmission = resolve;
+      }))
+      .mockImplementationOnce((_input, init) => new Promise<Response>((_resolve, reject) => {
+        pageSignal = init?.signal;
+        const abort = () => reject(pageSignal?.reason);
+        if (pageSignal?.aborted) abort();
+        else pageSignal?.addEventListener("abort", abort, { once: true });
+      }))
+      .mockResolvedValueOnce(jsonResponse({
+        scanId: "scan-2",
+        status: "Finished",
+        criticalVulnerabilities: [],
+        nextCursor: "scan-2-cursor",
+      }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<App />);
+    submitRepository("https://github.com/owner/first");
+    await flushRequests();
+    await advanceTime(2000);
+
+    submitRepository("https://github.com/owner/second");
+    fireEvent.click(screen.getByRole("button", { name: "Show more" }));
+    expect(pageSignal).toBeInstanceOf(AbortSignal);
+
+    await act(async () => {
+      resolveSubmission!(jsonResponse({ scanId: "scan-2", status: "Queued" }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(pageSignal?.aborted).toBe(true);
+    expect(screen.getByText("scan-2", { selector: ".scan-id code" })).toBeInTheDocument();
+
+    await advanceTime(2000);
+    expect(screen.queryByText(/Could not load more findings/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Show more" })).toBeEnabled();
+    expect(screen.getByRole("status")).toBeEmptyDOMElement();
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+  });
+
+  it("automatically retries a 408 status response after bounded backoff", async () => {
+    vi.useFakeTimers();
+    const fetchMock = mockFetch(
+      jsonResponse({ scanId: "scan-1", status: "Queued" }),
+      jsonResponse({ error: "request timeout" }, 408),
+      finished([]),
+    );
+    render(<App />);
+    submitRepository();
+    await flushRequests();
+    await advanceTime(2000);
+
+    expect(screen.getByRole("alert")).toHaveTextContent("Status update failed: request timeout Retrying in 2 seconds.");
+    await advanceTime(1999);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await advanceTime(1);
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(screen.getByText("Finished", { selector: "[aria-live]" })).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("honors Retry-After for 429 without overlapping status requests", async () => {
+    vi.useFakeTimers();
+    let resolveRetriedPoll: ((response: Response) => void) | undefined;
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ scanId: "scan-1", status: "Queued" }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: "slow down" }), {
+        status: 429,
+        headers: { "Content-Type": "application/json", "Retry-After": "5" },
+      }))
+      .mockImplementationOnce(() => new Promise<Response>((resolve) => {
+        resolveRetriedPoll = resolve;
+      }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<App />);
+    submitRepository();
+    await flushRequests();
+    await advanceTime(2000);
+
+    expect(screen.getByRole("alert")).toHaveTextContent("Status update failed: slow down Retrying in 5 seconds.");
+    await advanceTime(4999);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await advanceTime(1);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    await advanceTime(4000);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    await act(async () => {
+      resolveRetriedPoll!(finished([]));
+      await Promise.resolve();
+    });
+    expect(screen.getByText("Finished", { selector: "[aria-live]" })).toBeInTheDocument();
+
+    await advanceTime(10000);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("announces pagination and focuses results after a user-requested final page", async () => {
+    vi.useFakeTimers();
+    let resolvePage: ((response: Response) => void) | undefined;
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ scanId: "scan-1", status: "Queued" }))
+      .mockResolvedValueOnce(finished([finding("CVE-1")], "41"))
+      .mockImplementationOnce(() => new Promise<Response>((resolve) => {
+        resolvePage = resolve;
+      }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<App />);
+    submitRepository();
+    await flushRequests();
+    await advanceTime(2000);
+
+    const initialHeading = screen.getByRole("heading", { name: "Critical vulnerabilities (1)" });
+    const paginationStatus = screen.getByRole("status");
+    expect(initialHeading).not.toHaveFocus();
+    expect(paginationStatus).toBeEmptyDOMElement();
+    expect(paginationStatus).toHaveAttribute("aria-live", "polite");
+
+    const showMore = screen.getByRole("button", { name: "Show more" });
+    showMore.focus();
+    fireEvent.click(showMore);
+    expect(paginationStatus).toHaveTextContent("Loading more findings…");
+    expect(showMore).toBeDisabled();
+
+    await act(async () => {
+      resolvePage!(finished([finding("CVE-2")]));
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByRole("button", { name: "Show more" })).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Critical vulnerabilities (2)" })).toHaveFocus();
+    expect(paginationStatus).toHaveTextContent("All findings loaded. Showing 2 critical vulnerabilities.");
   });
 });

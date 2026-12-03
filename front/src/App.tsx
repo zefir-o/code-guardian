@@ -41,6 +41,7 @@ export default function App() {
             <ScanStatus scan={selectedScan} />
             {selectedScan.status === "Finished" && (
               <FindingsTable
+                key={selectedScan.scanId}
                 findings={selectedScan.criticalVulnerabilities}
                 nextCursor={selectedScan.nextCursor}
                 loadingMore={loadingMore}

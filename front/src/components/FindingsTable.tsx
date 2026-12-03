@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from "react";
 import type { CriticalVulnerability } from "../types";
 
 interface FindingsTableProps {
@@ -9,9 +10,36 @@ interface FindingsTableProps {
 }
 
 export function FindingsTable({ findings, nextCursor, loadingMore, error, onShowMore }: FindingsTableProps) {
+  const [paginationMessage, setPaginationMessage] = useState("");
+  const resultsTitle = useRef<HTMLHeadingElement>(null);
+  const pendingPage = useRef<{ findingCount: number; cursor?: string } | null>(null);
+
+  useEffect(() => {
+    const request = pendingPage.current;
+    if (!request || loadingMore) return;
+    pendingPage.current = null;
+
+    const pageCompleted = findings.length !== request.findingCount || nextCursor !== request.cursor;
+    if (!pageCompleted || error) {
+      setPaginationMessage("");
+      return;
+    }
+
+    setPaginationMessage(nextCursor
+      ? `Now showing ${findings.length} critical vulnerabilities.`
+      : `All findings loaded. Showing ${findings.length} critical vulnerabilities.`);
+    if (!nextCursor) resultsTitle.current?.focus();
+  }, [error, findings.length, loadingMore, nextCursor]);
+
+  function handleShowMore() {
+    pendingPage.current = { findingCount: findings.length, cursor: nextCursor };
+    setPaginationMessage("");
+    void onShowMore();
+  }
+
   return (
     <section className="results" aria-labelledby="results-title">
-      <h3 id="results-title">Critical vulnerabilities ({findings.length})</h3>
+      <h3 id="results-title" ref={resultsTitle} tabIndex={-1}>Critical vulnerabilities ({findings.length})</h3>
       {findings.length === 0 ? (
         <p className="empty-results">No critical vulnerabilities found.</p>
       ) : (
@@ -43,10 +71,13 @@ export function FindingsTable({ findings, nextCursor, loadingMore, error, onShow
         </div>
       )}
       {nextCursor && (
-        <button className="show-more" type="button" disabled={loadingMore} onClick={() => void onShowMore()}>
+        <button className="show-more" type="button" disabled={loadingMore} onClick={handleShowMore}>
           {loadingMore ? "Loading…" : "Show more"}
         </button>
       )}
+      <div className="pagination-status" role="status" aria-live="polite" aria-atomic="true">
+        {loadingMore ? "Loading more findings…" : paginationMessage}
+      </div>
       {error && <p className="error" role="alert">{error}</p>}
     </section>
   );

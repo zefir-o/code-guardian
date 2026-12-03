@@ -156,4 +156,46 @@ describe("scan API", () => {
     await rejection;
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  it("exposes a delta-seconds Retry-After delay for rate-limited responses", async () => {
+    mockFetch(new Response(JSON.stringify({ error: "slow down" }), {
+      status: 429,
+      headers: { "Content-Type": "application/json", "Retry-After": "3" },
+    }));
+    const controller = new AbortController();
+
+    await expect(getScan("scan-1", controller.signal)).rejects.toMatchObject({
+      name: "HttpError",
+      status: 429,
+      retryAfterMs: 3000,
+    });
+  });
+
+  it("parses an HTTP-date Retry-After delay relative to the current time", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    mockFetch(new Response(JSON.stringify({ error: "slow down" }), {
+      status: 429,
+      headers: { "Content-Type": "application/json", "Retry-After": "Thu, 01 Jan 2026 00:00:30 GMT" },
+    }));
+    const controller = new AbortController();
+
+    await expect(getScan("scan-1", controller.signal)).rejects.toMatchObject({
+      status: 429,
+      retryAfterMs: 30000,
+    });
+  });
+
+  it("ignores an invalid Retry-After value", async () => {
+    mockFetch(new Response(JSON.stringify({ error: "slow down" }), {
+      status: 429,
+      headers: { "Content-Type": "application/json", "Retry-After": "not-a-date" },
+    }));
+    const controller = new AbortController();
+
+    await expect(getScan("scan-1", controller.signal)).rejects.toMatchObject({
+      status: 429,
+      retryAfterMs: undefined,
+    });
+  });
 });
