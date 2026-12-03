@@ -29,14 +29,18 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 COPY prisma ./prisma
 RUN npm ci
-COPY tsconfig.json ./
-COPY src ./src
-COPY scripts ./scripts
-RUN npm run build \
-    && mkdir -p /app/data /home/node/.cache/trivy \
+RUN mkdir -p /app/data /home/node/.cache/trivy \
     && chown -R node:node /app/data /home/node/.cache/trivy \
     && su -s /bin/sh node -c "trivy fs --download-db-only --scanners vuln /tmp" \
     && su -s /bin/sh node -c "trivy fs --download-java-db-only --scanners vuln /tmp"
+COPY tsconfig.json ./
+COPY src ./src
+COPY scripts ./scripts
+COPY benchmark ./benchmark
+RUN npm run benchmark:generate \
+    && npm run build \
+    && mkdir -p /app/data \
+    && chown -R node:node /app/data
 
 ENV NODE_ENV=production
 USER node

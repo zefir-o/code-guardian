@@ -1,0 +1,104 @@
+generator client {
+  provider = "prisma-client-js"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("BENCHMARK_DATABASE_URL")
+}
+
+model BenchmarkRun {
+  id              String    @id
+  profile         String
+  state           String    @default("Running")
+  corpusVersion   String
+  seed            String
+  configJson      String
+  environmentJson String    @default("{}")
+  target          String
+  codeIdentity    String    @default("unknown")
+  imageIdentity   String    @default("unknown")
+  runtimeIdentity String    @default("unknown")
+  nextOrdinal     Int       @default(0)
+  cycle           Int       @default(0)
+  requested       Int
+  executed        Int       @default(0)
+  skipped         Int       @default(0)
+  aggregateJson   String    @default("{}")
+  terminalError   String?
+  createdAt       DateTime  @default(now())
+  startedAt       DateTime  @default(now())
+  finishedAt      DateTime?
+  updatedAt       DateTime  @updatedAt
+  cases           BenchmarkCase[]
+  samples         BenchmarkResourceSample[]
+  cycles          BenchmarkCycle[]
+
+  @@index([createdAt])
+  @@map("benchmark_runs")
+}
+
+model BenchmarkCase {
+  id                 Int      @id @default(autoincrement())
+  runId              String
+  caseId             String
+  ordinal            Int
+  category           String
+  payloadJson        String
+  expectation        String
+  httpStatus         Int?
+  scanId             String?
+  scanStatus         String?
+  errorCode          String?
+  latencyMs          Float?
+  terminalLatencyMs  Float?
+  correct            Boolean
+  failureClass       String?
+  skipReason         String?
+  detailsJson        String   @default("{}")
+  createdAt          DateTime @default(now())
+  completedAt        DateTime @default(now())
+  run                BenchmarkRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@unique([runId, caseId])
+  @@index([runId, ordinal])
+  @@map("benchmark_cases")
+}
+
+model BenchmarkResourceSample {
+  id                 Int      @id @default(autoincrement())
+  runId              String
+  containerId        String
+  timestamp          DateTime
+  elapsedMs          Int
+  serviceRssBytes    BigInt?
+  gitRssBytes        BigInt?
+  trivyRssBytes      BigInt?
+  processCount       Int?
+  cgroupCurrentBytes BigInt?
+  cgroupPeakBytes    BigInt?
+  configuredLimit    BigInt?
+  effectiveLimit     BigInt?
+  accountingStatus   String
+  samplerPresent     Boolean  @default(true)
+  detailsJson        String   @default("{}")
+  run                BenchmarkRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@unique([runId, containerId, timestamp])
+  @@index([runId, timestamp])
+  @@map("benchmark_resource_samples")
+}
+
+model BenchmarkCycle {
+  id          Int      @id @default(autoincrement())
+  runId       String
+  cycle       Int
+  summaryJson String
+  startedAt   DateTime
+  finishedAt  DateTime
+  run         BenchmarkRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@unique([runId, cycle])
+  @@map("benchmark_cycles")
+}

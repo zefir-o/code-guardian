@@ -12,7 +12,7 @@ The assignment's target repository is a GitHub fork of **OWASP NodeGoat**. The s
 2. Memory efficiency under the streaming constraint (pass/fail for the assignment).
 3. Robust error handling, type safety, and observability.
 
-**Current implementation status:** the core backend is implemented in strict ESM TypeScript with Fastify, Prisma/SQLite, Trivy local and server modes, a bounded worker pool, streaming CRITICAL-only report processing, durable job events, restart recovery, structured logging, graceful shutdown, and a 500 MiB+ fixture self-test. `README.md`, the npm lockfile, committed Prisma migrations, an application-local Dockerfile, root Compose runtime, WSL cgroup memory-verification harness, and a persistent unit/component/memory test suite are present.
+**Current implementation status:** the core backend is implemented in strict ESM TypeScript with Fastify, Prisma/SQLite, Trivy local and server modes, a bounded worker pool, streaming CRITICAL-only report processing, durable job events, restart recovery, structured logging, graceful shutdown, and a 500 MiB+ fixture self-test. A separate operational benchmark harness provides seeded mixed-input, capped real-scan, load, soak, resume, resource-sampling, durable history, and reporting workflows without changing the production API. `README.md`, the npm lockfile, committed Prisma migrations, an application-local Dockerfile, root Compose runtime, WSL cgroup memory-verification harnesses, and a persistent unit/component/memory test suite are present.
 
 The authoritative assignment details are in `docs/Backend - Gadi .pdf`.
 
@@ -21,12 +21,14 @@ The authoritative assignment details are in `docs/Backend - Gadi .pdf`.
 - `app/`: self-contained npm application package and Docker build context; local npm commands run from this directory.
 - `app/src/`: application code separated into `controller/`, `service/` (including `ports/`), `worker/`, `infrastructure/` (persistence, scanner, filesystem, Git, report, logging, and process adapters), `domain/`, and `config/`; `app/src/index.ts` is the composition root.
 - `app/prisma/`: SQLite schema and migrations for jobs, vulnerabilities, and job events.
+- `app/benchmark/`: external benchmark CLI/configuration, seeded corpus, bounded scheduler/runner, metrics/reporting, resource sampler, and independent Prisma schema/migrations/client.
 - `app/scripts/generate-fixture.ts`: streaming generator for Trivy-shaped reports of a configurable size.
+- `app/scripts/benchmark*.ts`, `app/scripts/benchmark/`: benchmark CLI, Prisma/sampler launchers, and WSL fresh/attached orchestration with retained evidence and scoped cleanup.
 - `app/scripts/memory/`: WSL/Compose acceptance runner, cgroup peak/limit checks, real API workloads, negative controls, and failure-path checks.
-- `app/Dockerfile`, `app/.dockerignore`, `docker-compose.yml`: self-contained Node 24/Trivy 0.77.0 image and exact-byte constrained runtime. Compose uses `./app` as its build context.
-- `README.md`: installation, configuration, API, server-pool, routine tests, and memory self-test instructions.
-- `app/test/`: persistent unit, component, and memory regression suites; `app/test/index.ts` is the explicit cross-platform entry point, with typed shared helpers under `app/test/helpers/`.
-- `app/package.json`, `app/package-lock.json`, `app/tsconfig.json`, `app/tsconfig.test.json`: Node.js dependencies, scripts, strict production ESM TypeScript configuration, and no-emit source/test type-checking.
+- `app/Dockerfile`, `app/.dockerignore`, `docker-compose.yml`: self-contained Node 24/Trivy 0.77.0 image, exact-byte constrained application runtime, and separate benchmark-profile generator cgroup sharing only the application network/data volume.
+- `README.md`: installation, configuration, API, server-pool, routine tests, memory self-test, and benchmark execution/reporting instructions.
+- `app/test/`: persistent unit, component, benchmark, and memory regression suites; `app/test/index.ts` is the explicit cross-platform entry point, with typed shared helpers under `app/test/helpers/`.
+- `app/package.json`, `app/package-lock.json`, `app/tsconfig.json`, `app/tsconfig.test.json`: Node.js dependencies, scripts, strict production ESM TypeScript configuration, and no-emit source/benchmark/test type-checking.
 - `docs/Backend - Gadi .pdf`: assignment objectives, API contract, constraints, evaluation criteria, self-test, and submission requirements.
 - `decisions.md`: the agreed design for the service (scope, API contract, layering, persistence, scanner modes, worker pool, security, observability, verification), including assumptions and trade-offs made where the brief is ambiguous. Implementation must follow it.
 
@@ -91,7 +93,7 @@ npm run build
 npm start
 ```
 
-Other available commands, also run from `app/`, are `npm run dev`, `npm run prisma:generate`, `npm run generate-fixture -- <output-path> <size-in-MiB>`, `npm test`, `npm run test:typecheck`, and `npm run test:coverage`. No lint or formatter script is configured.
+Other available commands, also run from `app/`, are `npm run dev`, `npm run prisma:generate`, `npm run generate-fixture -- <output-path> <size-in-MiB>`, `npm run benchmark:generate`, `npm run benchmark:deploy`, `npm run bench -- <benchmark-options>`, `npm run bench:report`, `npm run bench:compare`, `npm run bench:resume`, `npm test`, `npm run test:typecheck`, and `npm run test:coverage`. No lint or formatter script is configured.
 
 Generate a large fixture and run the post-build memory check from `app/` with:
 
@@ -120,13 +122,15 @@ No formatter or linter is configured. Match the existing naming and code style, 
 
 ## Testing and verification
 
-From `app/`, run the persistent routine suite with `npm test`, strict source/test checking with `npm run test:typecheck`, and Node's per-file TypeScript coverage with `npm run test:coverage`. The explicit `app/test/index.ts` entry imports all suites; keep it current when adding files. `app/tsconfig.test.json` includes `app/src/` and `app/test/` with `noEmit`, so test builds do not write into `app/dist/`.
+From `app/`, run the persistent routine suite with `npm test`, strict source/test checking with `npm run test:typecheck`, and Node's per-file TypeScript coverage with `npm run test:coverage`. The explicit `app/test/index.ts` entry imports all suites; keep it current when adding files. `app/tsconfig.test.json` includes `app/src/`, `app/benchmark/`, benchmark scripts, and `app/test/` with `noEmit`, so test builds do not write into `app/dist/`.
 
 Use `node:test`, `node:assert/strict`, and typed mocks/fakes at subprocess, clock, network, persistence, workspace, and service-port boundaries. Exercise real domain/service policy and orchestration; use real streaming-parser I/O, Fastify injection, and migration-built disposable SQLite databases where component behavior matters. Restore globals and fake clocks after each test. Routine tests must not open listening ports, invoke real Git/Trivy, touch the configured development database, retain whole expected-finding collections, or leave temporary state.
 
 The routine memory regression streams 10,001 mixed-severity findings with ignored payloads through production report processing in a `--max-old-space-size=64` child. It requires exactly 2,501 CRITICAL findings, writes no batch over 500, reports peak sampled heap and maximum RSS, and enforces 48 MiB sampled-heap and 192 MiB RSS budgets. Incorrect counts, missing metrics, OOM, non-zero exits, and budget excess fail the test.
 
 The README-documented 525 MiB fixture self-test and WSL behavioral checks remain required acceptance layers. Through WSL Ubuntu, `bash app/scripts/memory/verify-wsl.sh all` runs the missing-accounting and OOM negative controls, a 525 MiB fixture, two real local scans, two server-mode scans, scanner failure, and low-disk behavior under Compose's configured `mem_limit: 200000000` with swap disabled. The harness validates Docker's configured values and the kernel's page-aligned effective limit, records whole-container peak/headroom, and rejects missing accounting or OOM; the routine process-local memory regression and final Node RSS are not whole-container acceptance evidence.
+
+Benchmark acceptance uses `bash app/scripts/benchmark/verify-wsl.sh smoke` plus explicit mixed, capped real-scan, load, and soak commands from `README.md`. The generator runs outside the application's cgroup and uses a separate benchmark database; evidence is retained under `tmp/benchmark-evidence/`. Fresh cleanup is restricted to the unique benchmark Compose project. Missing accounting is inconclusive, deliberate target failure is not a passing workload, and the eight-hour profile is routinely verified with fake-clock cycles plus a short real duration-bounded run rather than an unattended overnight claim.
 
 For the optional React client, verify submission, two-second polling, and result display after `Finished`. Passing a small-report test alone is not evidence that the out-of-memory requirement is satisfied.
 

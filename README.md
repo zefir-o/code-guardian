@@ -201,6 +201,99 @@ The pool probes `/healthz` and `/version` every 30 seconds. A server is eligible
 
 Trivy server traffic contains repository vulnerability data. Trivy does not provide TLS itself; use an authenticated TLS-terminating proxy for remote servers and configure the corresponding `https://` URLs.
 
+## Benchmark corpus and profiles
+
+The operational benchmark harness lives under `app/benchmark/` and uses `code-guardian-benchmark.db`, a database separate from the durable scan-job queue. Generate its Prisma client and apply only its committed migrations before the first run:
+
+```sh
+cd app
+npm run benchmark:generate
+npm run benchmark:deploy
+npm run bench -- corpus --cases 2000 --seed 1 --corpus-version v1
+```
+
+The corpus command reports **2,000 cases** and per-category totals. Corpus `v1` covers valid OWASP NodeGoat URLs, syntactically valid nonexistent GitHub repositories, unsupported hosts and schemes, credentials, query/fragment and traversal forms, malformed URLs and JSON, non-URLs, missing/wrong-typed fields, and inert file/path/shell-injection strings. Identical version, seed, and count values reproduce IDs, bodies, categories, and expectations. Injection-like values are generated data only: the harness never executes them or resolves them as paths.
+
+Use an explicit profile and bounded settings:
+
+```sh
+npm run bench -- --profile validation --cases 2000 --concurrency 4
+npm run bench -- --profile mixed --cases 2000 --seed 1 --real-scans 4
+npm run bench -- --profile real-scan --cases 2 --real-scans 2 --duration 15m
+npm run bench -- --profile load --requests 100000 --concurrency 20 --rate 100 --max-duration 30m
+npm run bench -- --profile soak --duration 8h --real-scans 1 --max-db-size 1GiB
+```
+
+`validation` and the default `load` profile use only non-job-creating inputs. `mixed` and `real-scan` consume the independent `--real-scans` allowance; accepted cases above it are persisted as `skipped-real-scan-limit`, not submitted or counted as scans. A load run can create jobs only when `--real-scans` is explicitly positive. Concurrency, scan polling concurrency, request/scan deadlines, run duration, and database size all have finite bounds. Non-loopback targets other than the Compose `app` host require `BENCHMARK_TARGET_ALLOWLIST`.
+
+**Validation HTTP load is not Git/Trivy throughput.** It measures rejection and HTTP handling without cloning or scanning. Only terminal `real-scan` cases with recorded resource evidence describe scanner behavior.
+
+### WSL Compose execution
+
+From the documented WSL Ubuntu checkout, the wrapper creates a fresh target and a generator in a separate cgroup, starts the app-side sampler, writes a report through the benchmark CLI, and retains evidence under `tmp/benchmark-evidence/<unique-run>/`:
+
+```sh
+cd /path/to/code-guardian
+bash app/scripts/benchmark/verify-wsl.sh smoke
+bash app/scripts/benchmark/verify-wsl.sh run --profile mixed --cases 2000 --seed 1 --real-scans 2 --max-duration 30m --max-db-size 256MiB
+bash app/scripts/benchmark/verify-wsl.sh run --profile real-scan --cases 2 --real-scans 2 --max-duration 30m --max-db-size 64MiB
+bash app/scripts/benchmark/verify-wsl.sh run --profile load --requests 100000 --concurrency 20 --rate 100 --max-duration 30m --max-db-size 512MiB
+bash app/scripts/benchmark/verify-wsl.sh run --profile soak --duration 8h --cases 2000 --real-scans 1 --max-db-size 1GiB
+```
+
+For another checkout, change only the mounted path. `smoke` runs ten validation cases. `run` accepts the normal benchmark CLI arguments; real GitHub scans are explicit and capped. The eight-hour command is the documented unattended soak profile, but routine verification uses long-cycle fake-clock tests plus a short real duration-bounded run.
+
+The wrapper checks readiness, records sampler output and Docker exit/OOM state, and saves `output.json`, `report.json`, `benchmark.db`, and `docker-state.json`. Fresh mode deletes only its uniquely named Compose project resources after preserving evidence. It never mounts `/var/run/docker.sock` into either container. To exercise an existing target explicitly:
+
+```sh
+BENCHMARK_COMPOSE_PROJECT=code-guardian bash app/scripts/benchmark/verify-wsl.sh attached --profile validation --cases 100 --max-duration 5m
+```
+
+Attached evidence is labelled non-independent and cleanup leaves that application running. For a resumable fresh run, set `BENCHMARK_KEEP_CONTAINERS=true`, interrupt it, then use the printed unique project and run IDs:
+
+```sh
+BENCHMARK_COMPOSE_PROJECT=<benchmark-owned-project> bash app/scripts/benchmark/verify-wsl.sh attached resume --run <interrupted-id>
+BENCHMARK_COMPOSE_PROJECT=<benchmark-owned-project> bash app/scripts/benchmark/verify-wsl.sh cleanup
+```
+
+Use the `cleanup` command only with a benchmark-owned project printed by the wrapper. `missing-accounting` and `target-failure` commands exercise the inconclusive-accounting and fatal-target paths deliberately; neither is presented as a passing workload.
+
+Measured on 2026-12-03, mixed run `53167af5-025f-45f5-b2c5-0ffc68e25c57` completed with 2,000 requested = 1,735 executed + 265 real-scan-limit skips, 2,000 correct outcomes, zero unexpected failures, two jobs (one Finished and one expected CLONE_FAILED), and empty `/tmp/code-guardian`. The retained run under `tmp/benchmark-evidence/benchmark-20261203102541-5143/` is authoritative: kernel peak was 144,568,320 bytes, effective limit 199,999,488 bytes, headroom 55,431,168 bytes, and Docker reported healthy/non-OOM.
+
+Load run `b9ddeaf1-a2df-4b76-9266-7f6e24d8e090` completed 100,000/100,000 non-job requests in 122,559 ms (815.934 requests/second), with 100,000 durable HTTP 400 rows, no scan IDs, zero skips/failures/jobs, and 126 resource samples. Kernel peak was 112,795,648 bytes with 87,203,840 bytes headroom; the target remained healthy and workspaces were empty. Evidence is retained under `tmp/benchmark-evidence/benchmark-20261203102803-6843/`.
+
+### Benchmark results, comparison, and retention
+
+Print a human summary, compare two retained runs, or export the same evidence as redacted JSON:
+
+```sh
+npm run bench:report -- --run <candidate-id>
+npm run bench:report -- --run <candidate-id> --json > tmp/benchmark-run.json
+npm run bench:compare -- --baseline <baseline-id> --candidate <candidate-id>
+npm run bench:compare -- --baseline <baseline-id> --candidate <candidate-id> --max-latency 500ms --max-error-rate 0.01 --min-throughput 20
+npm run bench:resume -- --run <interrupted-fixed-count-id>
+```
+
+Reports include run/config/code/image/runtime identity; requested, executed, skipped, correct, expected-failure, and unexpected-failure counts; job creation; category and terminal outcome counts; HTTP status, stable scan error-code, failure-class, and skip-reason distributions; active duration, throughput, database bytes, and soak cycle summaries. Comparisons show correctness, category, throughput, approximate latency, memory, and failure-rate deltas with units. Comparison is informational without an explicitly declared budget; `--max-latency`, `--max-error-rate`, or `--min-throughput` violations produce a nonzero exit. Reports and comparisons never modify historical runs. JSON export redacts bearer tokens, credentials, passwords, and similarly sensitive configuration values.
+
+Failure classes are `product-defect`, `infrastructure-error`, `timeout-request`, `timeout-scan`, and `harness-error`. Expected HTTP 400 rejections and nonexistent-repository `CLONE_FAILED` outcomes are correct, not product failures. `skipped-real-scan-limit` is an intentional safety skip; `interrupted-in-flight` records work stopped by interruption. Run states are `Running`, `Completed`, `CompletedWithFailures`, `Interrupted`, `Failed`, and `Inconclusive`. Only an `Interrupted` fixed-count run can be resumed; it uses its original immutable seed and configuration and skips durable case IDs. Soak deadlines end normally instead of being resumed as fixed-count work.
+
+Latency count, minimum, maximum, and mean are exact. The bounded 64-bucket base-2 histogram reports p50/p95/p99 using bucket upper bounds; these percentiles are **approximate**, and the report includes the method and bucket boundaries. Per-case SQLite rows retain exact evidence without keeping all cases or latencies in runner memory.
+
+Memory fields distinguish sampled service/Git/Trivy RSS and cgroup-current maxima from the cgroup v2 `memory.peak` or v1 `memory.max_usage_in_bytes` kernel lifetime peak. `effectiveLimitBytes` and `headroomBytes` refer to that kernel peak. Fresh-container, attached-container, and process-only scopes are not silently interchangeable; comparisons label differing container/scope evidence. Missing accounting or sampler failure makes the memory verdict `inconclusive`; no memory-compliance claim is made. A kernel peak above the effective limit produces `limit-exceeded`, a failed workload exit, and an explicit caveat. The sampler's own overhead belongs to the application container scope.
+
+The benchmark database grows with cases and samples. Set `--max-db-size`, export needed evidence, and remove only `app/data/code-guardian-benchmark.db` (plus its SQLite `-wal`/`-shm` files) after stopping benchmark processes to discard all benchmark history. Never delete `code-guardian.db` as benchmark cleanup. Scan workspaces remain governed by the production pipeline's success/failure cleanup; benchmark case details say `not-observable` when the public API cannot prove filesystem cleanup.
+
+Before migrations or run creation, the harness checks free space for the remaining bytes up to `--max-db-size` (or `BENCHMARK_MAX_DATABASE_BYTES` for the migration wrapper). The WSL launcher independently requires `BENCHMARK_MINIMUM_FREE_BYTES` (default 1 GiB) before creating evidence or containers. Low space returns a diagnostic `storage-limit`/preflight failure instead of an unhandled write crash; SQLite `ENOSPC`/`SQLITE_FULL` during execution also stops new work through the transactional storage-limit path.
+
+Troubleshooting:
+
+- `CompletedWithFailures`: inspect failure classes and per-case rows before comparing performance; external GitHub/DNS failures are infrastructure evidence, not scanner throughput.
+- `timeout-scan`: increase the finite `--scan-timeout` only for expected scanner duration; do not retry real scans aggressively.
+- `Interrupted` after a disk stop: export/delete old benchmark data or raise a deliberate storage ceiling before resume.
+- `inconclusive` memory: verify the sampler JSONL path on the shared volume and readable cgroup peak/current files rather than substituting final Node RSS.
+- Target refused or OOM-killed: retain the failed summary and Docker exit/OOM evidence, restore the target explicitly, and start a fresh independent run.
+
 ## Automated tests
 
 Run the complete routine suite, strict test type-checking, or per-file TypeScript source coverage from `app/` with:

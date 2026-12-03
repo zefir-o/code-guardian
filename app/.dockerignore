@@ -5,5 +5,7 @@ tmp
 test
 coverage
 tsconfig.test.json
+benchmark/generated
+benchmark/results
 *.log
 .env

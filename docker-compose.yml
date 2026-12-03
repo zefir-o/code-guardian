@@ -35,6 +35,31 @@ services:
     tmpfs:
       - /tmp:rw,size=1048576
 
+  benchmark:
+    build:
+      context: ./app
+      dockerfile: Dockerfile
+    image: code-guardian:node24.14.1-trivy0.77.0
+    profiles: ["benchmark"]
+    user: node
+    environment:
+      BENCHMARK_TARGET: http://app:3000
+      BENCHMARK_DATABASE_URL: file:/app/data/code-guardian-benchmark.db
+      BENCHMARK_CONFIGURED_MEMORY_BYTES: "200000000"
+      BENCHMARK_API_TOKEN: ${BENCHMARK_API_TOKEN:-}
+      BENCHMARK_CODE_IDENTITY: ${BENCHMARK_CODE_IDENTITY:-unknown}
+      BENCHMARK_IMAGE_IDENTITY: code-guardian:node24.14.1-trivy0.77.0
+      NODE_OPTIONS: "--max-old-space-size=128"
+    mem_limit: 536870912
+    memswap_limit: 536870912
+    volumes:
+      - app-data:/app/data
+    depends_on:
+      app:
+        condition: service_healthy
+    entrypoint: ["bash", "/app/scripts/benchmark-container.sh"]
+    command: ["--profile", "validation", "--cases", "10", "--max-duration", "2m"]
+
   trivy-server:
     image: aquasec/trivy:0.77.0
     profiles: ["server"]
