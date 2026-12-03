@@ -43,7 +43,7 @@ services:
       - /workspace:rw,size=1048576,mode=1777
 
   trivy-server:
-    image: aquasec/trivy:0.77.0
+    image: aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
     profiles: ["server"]
     command: ["server", "--listen", "0.0.0.0:4954"]
     environment:

@@ -10,6 +10,7 @@ import "./unit/run-command.test.js";
 import "./unit/git-repository-cloner.test.js";
 import "./unit/local-trivy-scanner.test.js";
 import "./unit/server-trivy-scanner.test.js";
+import "./unit/trivy-provenance.test.js";
 import "./unit/scan-pipeline.test.js";
 import "./unit/worker-pool.test.js";
 import "./component/stream-json-report-reader.test.js";

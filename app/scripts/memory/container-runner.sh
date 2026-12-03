@@ -64,6 +64,15 @@ set +e
 workload_exit=$?
 set -e
 
+set +e
+trivy_provenance="$(node /app/scripts/memory/trivy-provenance.ts)"
+provenance_exit=$?
+set -e
+if [[ $provenance_exit -ne 0 || -z "$trivy_provenance" ]]; then
+  trivy_provenance="{\"status\":\"unavailable\",\"error\":\"Trivy provenance collector exited ${provenance_exit}\"}"
+fi
+export TRIVY_PROVENANCE="$trivy_provenance"
+
 [[ -r "$peak_path" ]] || emit_inconclusive "peak accounting disappeared after the workload"
 peak_bytes="$(<"$peak_path")"
 [[ "$peak_bytes" =~ ^[0-9]+$ ]] || emit_inconclusive "peak accounting is not numeric: $peak_bytes"
@@ -80,6 +89,7 @@ peak_bytes="$(<"$peak_path")"
       limitBytes,
       peakBytes,
       headroomBytes: limitBytes - peakBytes,
+      trivyProvenance: JSON.parse(process.env.TRIVY_PROVENANCE),
     };
     const output = JSON.stringify(evidence);
     require("node:fs").writeFileSync(process.env.MEMORY_RESULT_PATH, output + "\n");
@@ -95,6 +105,7 @@ MEMORY_MODE="$mode" MEMORY_RESULT_PATH="$result_path" CGROUP_VERSION="$cgroup_ve
     const exitCode = Number(process.env.WORKLOAD_EXIT);
     const limitBytes = Number(process.env.EFFECTIVE_MEMORY_BYTES);
     const peakBytes = Number(process.env.PEAK_BYTES);
+    const trivyProvenance = JSON.parse(process.env.TRIVY_PROVENANCE);
     const evidence = {
       schemaVersion: 1,
       mode: process.env.MEMORY_MODE,
@@ -111,7 +122,8 @@ MEMORY_MODE="$mode" MEMORY_RESULT_PATH="$result_path" CGROUP_VERSION="$cgroup_ve
       image: process.env.IMAGE_REF || "code-guardian:node24.14.1-trivy0.77.0",
       nodeVersion: process.version,
       gitVersion: execFileSync("git", ["--version"], { encoding: "utf8" }).trim(),
-      trivyVersion: execFileSync("trivy", ["--version"], { encoding: "utf8" }).split("\n")[0].trim(),
+      trivyVersion: trivyProvenance.client?.version ? `Version: ${trivyProvenance.client.version}` : "unknown",
+      trivyProvenance,
     };
     const output = JSON.stringify(evidence);
     require("node:fs").writeFileSync(process.env.MEMORY_RESULT_PATH, output + "\n");

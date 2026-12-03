@@ -5,7 +5,7 @@ services:
     build:
       context: ./front
       dockerfile: Dockerfile
-    image: code-guardian-frontend:node24.14.1
+    image: code-guardian-frontend:node24.14.1-nginx1.30.6
     environment:
       API_PROXY_TARGET: ${API_PROXY_TARGET:-http://app:3000}
     ports:

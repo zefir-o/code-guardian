@@ -63,28 +63,36 @@ curl http://localhost:3000/ready
 docker compose -f docker-compose.front.yml up -d --build frontend
 ```
 
-Open http://localhost:5173. The separate frontend Compose project only manages its own `frontend` service and joins the application's existing external network; it does not start, stop, or reconfigure the application. Stop only the frontend with:
+Open http://localhost:5173. The frontend image runs `npm run build` in a Node build stage and serves the resulting static assets from unprivileged Nginx. Its runtime configuration provides SPA fallback and proxies `/api` without changing request paths, matching local Vite behavior. The separate frontend Compose project only manages its own `frontend` service and joins the application's existing external network; it does not start, stop, or reconfigure the application. Stop only the frontend with:
 
 ```sh
 docker compose -f docker-compose.front.yml stop frontend
 ```
 
-`FRONT_PORT` changes the host port, for example `FRONT_PORT=5174 docker compose -f docker-compose.front.yml up -d frontend` publishes the UI at http://localhost:5174. `APP_NETWORK` defaults to `code-guardian` and must match the application's network when customized. The container's `API_PROXY_TARGET` defaults to `http://app:3000` and can be overridden for another reachable application address.
+`FRONT_PORT` changes the host port, for example `FRONT_PORT=5174 docker compose -f docker-compose.front.yml up -d frontend` publishes the UI at http://localhost:5174. `APP_NETWORK` defaults to `code-guardian` and must match the application's network when customized. The container's `API_PROXY_TARGET` defaults to `http://app:3000` and can be overridden for another reachable application address. Local `npm run dev` continues to use Vite and its existing proxy configuration.
 
-This initial frontend does not accept or forward bearer tokens. It cannot use an application configured with `API_TOKEN`; use the documented API requests with an `Authorization: Bearer <API_TOKEN>` header instead.
+This frontend does not accept or forward bearer tokens. It cannot use an application configured with `API_TOKEN`; use the documented API requests with an `Authorization: Bearer <API_TOKEN>` header instead.
 
 ## Constrained Docker runtime
 
-`app/Dockerfile` uses `node:24.14.1-bookworm-slim`, installs Git and curl, downloads Trivy **0.77.0** with SHA-256 verification against the release checksums, generates Prisma Client, compiles the service, and preloads the vulnerability and Java databases. Compose uses `./app` as the build context, so repository documentation, OpenSpec files, and other root-level tooling are not part of the application build. The container applies committed migrations and runs as the non-root `node` user. Containerized scans use the image's Git and Trivy, not host installations.
+`app/Dockerfile` uses separate Trivy-download, application-build, production-dependency, and runtime stages. The final image contains compiled JavaScript, production dependencies with the generated Prisma Client and migration CLI, committed migrations, the fixture generator, and the supported memory-acceptance scripts; it does not retain the application TypeScript source tree or general build toolchain. It installs Git and curl, downloads Trivy **0.77.0** with SHA-256 verification against the release checksums, and preloads the vulnerability and Java databases. Compose uses `./app` as the build context, so repository documentation, OpenSpec files, and other root-level tooling are not part of the application build. The container applies committed migrations and runs as the non-root `node` user. Containerized scans use the image's Git and Trivy, not host installations.
 
 The Compose application uses:
 
 - `mem_limit: 200000000` and `memswap_limit: 200000000` (no swap);
 - `SCAN_WORKERS=1` and `API_CONCURRENCY=16`;
-- `NODE_OPTIONS=--max-old-space-size=96`;
+- `NODE_OPTIONS=--max-old-space-size=64`;
 - `TRIVY_SKIP_DB_UPDATE=true` and `TRIVY_SKIP_JAVA_DB_UPDATE=true` because the databases are already in the image.
 
-The numeric value is intentional: Compose `200m` means 200 MiB (209,715,200 bytes), whereas this configuration requests exactly 200,000,000 bytes. On the measured 4,096-byte-page WSL kernel, the effective cgroup limit is **199,999,488 bytes** after page alignment. The harness verifies both Docker's exact configured values and the effective limit. Rebuild the image to refresh its vulnerability databases; non-container local scans retain Trivy's normal update behavior.
+The numeric value is intentional: Compose `200m` means 200 MiB (209,715,200 bytes), whereas this configuration requests exactly 200,000,000 bytes. On the measured 4,096-byte-page WSL kernel, the effective cgroup limit is **199,999,488 bytes** after page alignment. The harness verifies both Docker's exact configured values and the effective limit.
+
+### Base-image and vulnerability-data provenance
+
+The app, benchmark, and frontend Node build stages use the same reviewed `node:24.14.1-bookworm-slim` multi-architecture OCI index digest. The frontend runtime uses a digest-pinned `nginxinc/nginx-unprivileged:1.30.6-alpine` index, and the optional Trivy server uses a digest-pinned `aquasec/trivy:0.77.0` index. The Node and Nginx indexes retain both `linux/amd64` and `linux/arm64`; the app Dockerfile's Trivy download mapping therefore remains multi-architecture.
+
+Refresh these pins deliberately: select reviewed release tags, resolve their registry **index** digests (for example with `docker buildx imagetools inspect`), verify the required platforms, update every affected Dockerfile/Compose reference together, and run the routine builds/tests plus the Docker and WSL acceptance checks. Do not replace an index with an architecture-specific child digest. Rebuilding also refreshes unpinned APT package updates; APT snapshots are intentionally not part of this local build.
+
+Trivy vulnerability and Java DB contents are intentionally fresh at image-build time rather than controlled, version-locked artifacts. Rebuild the image to refresh them; non-container local scans retain Trivy's normal update behavior. The memory runner adds `trivyProvenance` to its existing JSON evidence, including the client version, vulnerability/Java DB versions and timestamps, and configured server `/version` metadata. Missing optional metadata is reported as `unavailable` and does not alter scan results. If offline or byte-reproducible scanner data becomes a requirement, introduce a separately reviewed DB artifact and verification process instead of assuming the live downloads are reproducible.
 
 ### Application data and scan-workspace storage
 
@@ -147,22 +155,22 @@ TRIVY_MODE=server TRIVY_SERVERS=http://trivy-server:4954 docker compose up -d ap
 
 The `trivy-server` container is outside the application's memory limit. Only the application, Git, Trivy client, and verification helpers are included in the application's peak; server memory is neither included nor claimed.
 
-### Current HTTP-load evidence
+### Historical HTTP-load evidence at 256 MB
 
-On 2026-12-03, the 1,024-connection/16-read/100-submission-batch configuration completed 10,000 GETs in 10,162 ms and 10,000 POSTs in 38,730 ms. Every response was correct, all POST IDs were unique, and the database contained exactly 10,001 jobs and 10,001 `Queued` events including the seed. The app remained healthy and non-OOM. Whole-container peak was **110,522,368 bytes**, leaving **145,477,632 bytes** headroom under the 256,000,000-byte limit. See `tmp/memory-evidence/http-load.json`; this is HTTP/persistence evidence, not scanner evidence.
+On 2026-12-03, the 1,024-connection/16-read/100-submission-batch configuration completed 10,000 GETs in 10,162 ms and 10,000 POSTs in 38,730 ms. Every response was correct, all POST IDs were unique, and the database contained exactly 10,001 jobs and 10,001 `Queued` events including the seed. The app remained healthy and non-OOM. Whole-container peak was **110,522,368 bytes**, leaving **145,477,632 bytes** headroom under the **historical 256,000,000-byte limit**. See `tmp/memory-evidence/http-load.json`; this is HTTP/persistence evidence, not scanner evidence or a run under the active 200,000,000-byte limit.
 
 ### Trivy and total-process memory — high risk
 
 Streaming the JSON report bounds the Node parser; it does **not** bound Trivy's own Go process, Git, Prisma/SQLite, or filesystem page cache. These processes share the same cgroup. A large repository can therefore exceed the pod budget or be OOM-killed even when report parsing is correct. `SCAN_WORKERS=1`, the shallow clone, and the clone byte cap reduce exposure but do not provide a per-process Trivy memory limit or a hard filesystem quota.
 
-The final 2026-12-03 acceptance run passed at the current 256,000,000-byte/no-swap limit:
+A historical 2026-12-03 acceptance run passed at **256,000,000 bytes/no swap**:
 
-| Real API workload | Functional result | Maximum observed Trivy `VmHWM` | Whole-container peak | Headroom |
+| Real API workload | Functional result | Maximum observed Trivy `VmHWM` | Whole-container peak | Headroom at 256 MB |
 | --- | --- | ---: | ---: | ---: |
 | Two local NodeGoat scans | 12 CRITICAL each; Finished; cleanup | 121,352,192 bytes | 127,037,440 bytes | 128,962,560 bytes |
 | Two server-mode NodeGoat scans | 12 CRITICAL each; Finished; cleanup | 116,789,248 bytes | 127,516,672 bytes | 128,483,328 bytes |
 
-Historical measurements earlier on 2026-12-03 used the previous 200,000,000-byte/no-swap configuration, Trivy 0.77.0, Node 24.14.1, and Git 2.39.5. VS Code HEAD resolved immediately after that run was `9e8d4d5e7d2b868b246a161c90e9b9241496b018`.
+These observed peaks are below 200,000,000 bytes, but the 256 MB run is not presented as a 200 MB acceptance run. Historical measurements earlier on 2026-12-03 used the previous 200,000,000-byte/no-swap configuration, Trivy 0.77.0, Node 24.14.1, and Git 2.39.5. VS Code HEAD resolved immediately after that run was `9e8d4d5e7d2b868b246a161c90e9b9241496b018`.
 
 | Real API workload | Functional result | Maximum observed Trivy `VmHWM` | Whole-container peak | Headroom | Acceptance |
 | --- | --- | ---: | ---: | ---: | --- |
@@ -172,7 +180,7 @@ Historical measurements earlier on 2026-12-03 used the previous 200,000,000-byte
 
 The VS Code run also observed Git RSS at 70,578,176 bytes and service RSS at 121,978,880 bytes. These are maxima from different samples and must not be summed as a simultaneous total. `VmHWM` is a per-process high-water mark; cgroup peak includes all processes and page cache. None of these runs was OOM-killed and all exited zero at the workload level, but **all failed the previous limit's strict whole-container peak check**. A `Finished` scan is therefore not memory-compliance evidence.
 
-The current 256,000,000-byte setting is still unproven for arbitrary or large repositories. For production, measure each representative workload, budget for Git and Trivy peaks as well as Node, keep workers at one until concurrency is measured, and increase the pod limit or move scanning to appropriately sized isolated workers. Server mode moves vulnerability matching to an external Trivy server, but the local Trivy client, clone, and report remain in this pod. Very large files, file counts, JSON tokens, and concurrent scans can still exceed the budget.
+The current **200,000,000-byte** setting is still unproven for arbitrary or large repositories. For production, measure each representative workload, budget for Git and Trivy peaks as well as Node, keep workers at one until concurrency is measured, and increase the pod limit or move scanning to appropriately sized isolated workers. Server mode moves vulnerability matching to an external Trivy server, but the local Trivy client, clone, and report remain in this pod. Very large files, file counts, JSON tokens, and concurrent scans can still exceed the budget.
 
 ### Earlier measured evidence
 
@@ -341,7 +349,7 @@ The `jobs` table is the durable queue. Startup marks stale `Scanning` jobs `Fail
 
 ## Worker sizing
 
-The default of two workers bounds concurrent Git/Trivy processes and parser batches. Stream parsing keeps the Node heap small, but total pod memory also includes Node, Prisma/SQLite, Git, and Trivy client processes. Keep Trivy servers outside the constrained application pod. Raise `SCAN_WORKERS` only after measuring RSS and external-process memory under representative load; a large value can exceed a 256 MB pod even when the parser remains streaming.
+The default of two workers bounds concurrent Git/Trivy processes and parser batches. Stream parsing keeps the Node heap small, but total pod memory also includes Node, Prisma/SQLite, Git, and Trivy client processes. Keep Trivy servers outside the constrained application pod. Raise `SCAN_WORKERS` only after measuring RSS and external-process memory under representative load; a large value can exceed a 200 MB pod even when the parser remains streaming.
 
 ## Trivy server pool
 
@@ -456,7 +464,7 @@ From the documented WSL Ubuntu checkout, start the application independently and
 cd /path/to/code-guardian
 docker compose up -d app
 bash bench/scripts/benchmark/verify-wsl.sh smoke
-bash bench/scripts/benchmark/verify-wsl.sh run --profile mixed --cases 2000 --seed 1 --real-scans 2 --max-duration 30m --max-db-size 256MiB
+bash bench/scripts/benchmark/verify-wsl.sh run --profile mixed --cases 2000 --seed 1 --real-scans 2 --max-duration 30m --max-db-size 200MiB
 bash bench/scripts/benchmark/verify-wsl.sh run --profile real-scan --cases 2 --real-scans 2 --max-duration 30m --max-db-size 64MiB
 bash bench/scripts/benchmark/verify-wsl.sh run --profile load --requests 100000 --concurrency 20 --rate 100 --max-duration 30m --max-db-size 512MiB
 bash bench/scripts/benchmark/verify-wsl.sh run --profile soak --duration 8h --cases 2000 --real-scans 1 --max-db-size 1GiB
@@ -568,4 +576,4 @@ trivy fs .
 
 ## Operational limits and future work
 
-This deliverable is a single-instance service. SQLite write locking and its claim semantics are not intended for multiple replicas; use PostgreSQL with database row locking before scaling horizontally. Production frontend hosting and per-scan container sandboxing are future work. The root Compose runtime already enforces whole-container memory limits as documented above. Finished REST responses use internal cursor pages for bounded memory, with optional public cursor pagination for clients that need bounded downloads; GraphQL finished responses always use bounded cursor pages. The optional frontend still runs through Vite's development server rather than a production web server. For production hardening, run as an unprivileged user with a read-only root filesystem and consider gVisor or seccomp for scanner isolation.
+This deliverable is a single-instance service. SQLite write locking and its claim semantics are not intended for multiple replicas; use PostgreSQL with database row locking before scaling horizontally. Frontend TLS/authentication integration and per-scan container sandboxing are future work. The root Compose runtime already enforces whole-container memory limits as documented above. Finished REST responses use internal cursor pages for bounded memory, with optional public cursor pagination for clients that need bounded downloads; GraphQL finished responses always use bounded cursor pages. The optional frontend image serves compiled assets through unprivileged Nginx, while local development continues to use Vite. For additional production hardening, use a read-only root filesystem where supported and consider gVisor or seccomp for scanner isolation.

@@ -117,6 +117,26 @@ them; they are no longer accepted implementation behavior.
   provisioned filesystem/device/quota, not Compose. The verification `tmpfs`
   is failure injection only and is not physical limited-device evidence.
 
+## Container images and provenance
+
+- Node, unprivileged Nginx, and the optional Trivy server use reviewed,
+  multi-architecture registry index digests. Refresh tags and digests together,
+  verify amd64/arm64 support, and rerun builds and acceptance checks; never
+  substitute a single-platform child digest for the shared Node index.
+- The app has independent Trivy-download, build, production-dependency, and
+  runtime stages. Prisma CLI is a production dependency because migrations run
+  before every application start. The runtime keeps generated Prisma Client,
+  migrations, compiled service code, the fixture generator, and memory scripts,
+  but excludes the app source tree and general build dependencies.
+- The frontend builds static assets with Node and serves them from
+  unprivileged Nginx on container port 5173. Its template preserves `/api`
+  proxying and adds SPA fallback; local Vite development remains unchanged.
+- Trivy DB downloads intentionally remain fresh at image-build time. Existing
+  memory evidence records client and server DB provenance where available;
+  optional provenance failures are explicit and never change scan outcomes.
+  Controlled DB artifacts and APT snapshots are deferred unless offline or
+  byte-reproducible builds become requirements.
+
 ## Benchmark package boundary
 
 - The operational benchmark is a self-contained top-level `bench/` npm package,
@@ -158,8 +178,8 @@ them; they are no longer accepted implementation behavior.
 - HTTP admission accepts at most 1,024 sockets and uses a 10,000-entry listen
   backlog. `API_CONCURRENCY` bounds metadata/finding reads (default 16), while
   `ScanSubmissionBatcher` serializes durable submissions in transactions of at
-  most 100 jobs and matching audit events. The constrained runtime uses a 96
-  MiB V8 old-space cap and an exact 256,000,000-byte cgroup/no-swap limit.
+  most 100 jobs and matching audit events. The constrained runtime uses a 64
+  MiB V8 old-space cap and an exact 200,000,000-byte cgroup/no-swap limit.
   The external-client acceptance burst retries connection-limit resets and
   verifies 10,000 correct GETs, 10,000 unique POSTs, and exact persisted counts.
 
@@ -214,10 +234,12 @@ them; they are no longer accepted implementation behavior.
   199,999,488-byte effective peak limit by 24,576, 937,984, and 110,592 bytes
   respectively. Maximum observed Trivy `VmHWM` was 77,045,760, 71,585,792, and
   116,551,680 bytes. Those were failures under the previous 200,000,000-byte
-  setting. The final 256,000,000-byte acceptance run passed two local and two
+  setting. A historical 256,000,000-byte acceptance run passed two local and two
   server-mode NodeGoat scans with respective peaks of 127,037,440 and
-  127,516,672 bytes. The README retains the full evidence and does not claim
-  arbitrary large-repository compliance or present server mode as a memory-
+  127,516,672 bytes. Those observed peaks are below 200,000,000 bytes, but the
+  256 MB run is not a 200 MB acceptance result. The README retains the full
+  evidence and does not claim arbitrary large-repository compliance or server
+  mode as a memory-
   compliance workaround. Use representative measurements, appropriately sized
   isolated scan workers, and a larger pod budget where required.
 
@@ -294,7 +316,7 @@ them; they are no longer accepted implementation behavior.
   and migration-built disposable SQLite components. No routine test uses the
   development database, real Git/Trivy, or a listening network port.
 - **HTTP burst acceptance:** `verify-wsl.sh http-load` (also included in `all`)
-  runs the app at the exact 256,000,000-byte limit and drives simultaneous 10K
+  runs the app at the exact 200,000,000-byte limit and drives simultaneous 10K
   GET and POST bursts from a separate unconstrained container. It checks all
   responses, unique IDs, exact job/audit counts, health, OOM state, and cgroup
   headroom without including the load generator in the app's memory accounting.
