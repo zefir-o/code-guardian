@@ -34,6 +34,45 @@ For development with automatic reloads from `app/`:
 npm run dev
 ```
 
+## Optional scan frontend
+
+The small React interface in `front/` submits repository URLs, polls every two seconds, and displays critical vulnerabilities. Start the application first using the commands above, then open another terminal and run:
+
+```sh
+cd front
+npm ci
+npm run dev
+```
+
+Open http://localhost:5173. Vite proxies `/api` to `http://localhost:3000` by default; set `API_PROXY_TARGET` if the local application listens elsewhere.
+
+Run the frontend tests and production build from `front/` with:
+
+```sh
+npm test
+npm run build
+```
+
+To run the frontend beside the application through WSL:
+
+```sh
+wsl.exe -d Ubuntu
+cd /path/to/code-guardian
+docker compose up -d app
+curl http://localhost:3000/ready
+docker compose -f docker-compose.front.yml up -d --build frontend
+```
+
+Open http://localhost:5173. The separate frontend Compose project only manages its own `frontend` service and joins the application's existing external network; it does not start, stop, or reconfigure the application. Stop only the frontend with:
+
+```sh
+docker compose -f docker-compose.front.yml stop frontend
+```
+
+`FRONT_PORT` changes the host port, for example `FRONT_PORT=5174 docker compose -f docker-compose.front.yml up -d frontend` publishes the UI at http://localhost:5174. `APP_NETWORK` defaults to `code-guardian` and must match the application's network when customized. The container's `API_PROXY_TARGET` defaults to `http://app:3000` and can be overridden for another reachable application address.
+
+This initial frontend does not accept or forward bearer tokens. It cannot use an application configured with `API_TOKEN`; use the documented API requests with an `Authorization: Bearer <API_TOKEN>` header instead.
+
 ## Constrained Docker runtime
 
 `app/Dockerfile` uses `node:24.14.1-bookworm-slim`, installs Git and curl, downloads Trivy **0.77.0** with SHA-256 verification against the release checksums, generates Prisma Client, compiles the service, and preloads the vulnerability and Java databases. Compose uses `./app` as the build context, so repository documentation, OpenSpec files, and other root-level tooling are not part of the application build. The container applies committed migrations and runs as the non-root `node` user. Containerized scans use the image's Git and Trivy, not host installations.

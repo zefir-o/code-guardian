@@ -1,0 +1,19 @@
+name: code-guardian-frontend
+
+services:
+  frontend:
+    build:
+      context: ./front
+      dockerfile: Dockerfile
+    image: code-guardian-frontend:node24.14.1
+    environment:
+      API_PROXY_TARGET: ${API_PROXY_TARGET:-http://app:3000}
+    ports:
+      - "${FRONT_PORT:-5173}:5173"
+    networks:
+      - application
+
+networks:
+  application:
+    name: ${APP_NETWORK:-code-guardian}
+    external: true
