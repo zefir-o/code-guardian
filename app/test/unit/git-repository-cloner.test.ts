@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { GitRepositoryCloner, CLONE_TIMEOUT_MS } from "../../src/infrastructure/git/git-repository-cloner.js";
+import {
+  CLONE_MAX_BYTES,
+  CLONE_TIMEOUT_MS,
+  GitRepositoryCloner,
+} from "../../src/infrastructure/git/git-repository-cloner.js";
 import {
   CommandExecutionError,
   runCommand,
@@ -22,7 +26,13 @@ const input = {
 test("uses safe arguments, non-interactive Git configuration, and the five-minute default", async () => {
   let received: CommandOptions | undefined;
   const runner: CommandRunner = async (options) => { received = options; };
-  await new GitRepositoryCloner(silentLogger, CLONE_TIMEOUT_MS, runner).clone(input);
+  await new GitRepositoryCloner(
+    silentLogger,
+    CLONE_TIMEOUT_MS,
+    CLONE_MAX_BYTES,
+    runner,
+    async () => 0,
+  ).clone(input);
 
   assert.ok(received);
   assert.equal(received.command, "git");
@@ -50,7 +60,7 @@ test("maps command reasons to stable clone failure codes", async () => {
       throw new CommandExecutionError("clone command failed", reason);
     };
     await assert.rejects(
-      new GitRepositoryCloner(silentLogger, 100, runner).clone(input),
+      new GitRepositoryCloner(silentLogger, 100, CLONE_MAX_BYTES, runner).clone(input),
       (error: unknown) => {
         assert.ok(error instanceof ScanFailureError);
         assert.equal(error.failure.code, code);
@@ -64,14 +74,74 @@ test("maps command reasons to stable clone failure codes", async () => {
 test("rethrows non-command clone errors unchanged", async () => {
   const cause = new Error("unexpected");
   const runner: CommandRunner = async () => { throw cause; };
-  await assert.rejects(new GitRepositoryCloner(silentLogger, 100, runner).clone(input), cause);
+  await assert.rejects(
+    new GitRepositoryCloner(silentLogger, 100, CLONE_MAX_BYTES, runner).clone(input),
+    cause,
+  );
+});
+
+test("rejects a completed clone whose on-disk size exceeds the cap", async () => {
+  const runner: CommandRunner = async () => {};
+  const cloner = new GitRepositoryCloner(
+    silentLogger,
+    CLONE_TIMEOUT_MS,
+    100,
+    runner,
+    async () => 101,
+  );
+  await assert.rejects(cloner.clone(input), (error: unknown) => {
+    assert.ok(error instanceof ScanFailureError);
+    assert.equal(error.failure.code, "CLONE_SIZE_EXCEEDED");
+    assert.match(error.failure.message, /exceeded 100 bytes \(101 bytes observed\)/);
+    return true;
+  });
+});
+
+test("aborts an active clone when a size sample exceeds the cap", async () => {
+  const runner: CommandRunner = async ({ signal }) => new Promise<void>((_resolve, reject) => {
+    const fallback = setTimeout(() => reject(new Error("size monitor did not abort the clone")), 1_000);
+    signal?.addEventListener("abort", () => {
+      clearTimeout(fallback);
+      reject(new CommandExecutionError("repository clone aborted", "aborted"));
+    }, { once: true });
+  });
+  const cloner = new GitRepositoryCloner(
+    silentLogger,
+    CLONE_TIMEOUT_MS,
+    100,
+    runner,
+    async () => 101,
+    1,
+  );
+  await assert.rejects(cloner.clone(input), (error: unknown) => {
+    assert.ok(error instanceof ScanFailureError);
+    assert.equal(error.failure.code, "CLONE_SIZE_EXCEEDED");
+    return true;
+  });
+});
+
+test("accepts a completed clone exactly at the size cap", async () => {
+  const runner: CommandRunner = async () => {};
+  const cloner = new GitRepositoryCloner(
+    silentLogger,
+    CLONE_TIMEOUT_MS,
+    100,
+    runner,
+    async () => 100,
+  );
+  await assert.doesNotReject(cloner.clone(input));
 });
 
 test("terminates and escalates a hung clone using fake time", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const child = new FakeChild();
   const runner: CommandRunner = (options) => runCommand(options, () => child);
-  const completion = new GitRepositoryCloner(silentLogger, CLONE_TIMEOUT_MS, runner).clone(input);
+  const completion = new GitRepositoryCloner(
+    silentLogger,
+    CLONE_TIMEOUT_MS,
+    CLONE_MAX_BYTES,
+    runner,
+  ).clone(input);
 
   t.mock.timers.tick(CLONE_TIMEOUT_MS - 1);
   assert.deepEqual(child.killSignals, []);

@@ -3,6 +3,7 @@ set -euo pipefail
 
 mode="${1:?local or server mode is required}"
 [[ "$mode" == "local" || "$mode" == "server" ]]
+expected_scan_count="${EXPECTED_SCAN_COUNT:-2}"
 log=/tmp/code-guardian-api.log
 client_evidence=/tmp/code-guardian-api-evidence.json
 monitor_result=/tmp/code-guardian-process-evidence.json
@@ -49,12 +50,12 @@ bash /app/scripts/memory/process-monitor.sh "$monitor_result" "$service_pid" &
 monitor_pid=$!
 git --version
 trivy --version
-API_RESULT_PATH="$client_evidence" node /app/scripts/memory/api-client.mjs
+API_RESULT_PATH="$client_evidence" SCAN_COUNT="$expected_scan_count" node /app/scripts/memory/api-client.mjs
 printf '{"stage":"scans-complete","peakBytes":%s}\n' "$(<"$peak_path")"
 cleanup_workload
 trap - EXIT
 
-API_LOG="$log" API_RESULT_PATH="$client_evidence" MONITOR_RESULT="$monitor_result" API_MODE="$mode" node -e '
+API_LOG="$log" API_RESULT_PATH="$client_evidence" MONITOR_RESULT="$monitor_result" API_MODE="$mode" EXPECTED_SCAN_COUNT="$expected_scan_count" node -e '
   const fs = require("node:fs");
   const entries = fs.readFileSync(process.env.API_LOG, "utf8").trim().split("\n").flatMap((line) => {
     try { return [JSON.parse(line)]; } catch { return []; }
@@ -64,9 +65,10 @@ API_LOG="$log" API_RESULT_PATH="$client_evidence" MONITOR_RESULT="$monitor_resul
   const cloneStarts = entries.filter((entry) => entry.msg === "external command started" && entry.command === "git");
   const cleanup = entries.filter((entry) => entry.msg === "workspace cleanup completed");
   const maxActiveScans = Math.max(0, ...claims.map((entry) => entry.activeScans));
-  if (claims.length !== 2 || maxActiveScans !== 1) throw new Error("two scans did not execute serially with one active pipeline");
-  if (trivyStarts.length !== 2 || cloneStarts.length !== 2 || cleanup.length !== 2) {
-    throw new Error("expected two clone, scanner, and cleanup executions");
+  const expected = Number(process.env.EXPECTED_SCAN_COUNT);
+  if (claims.length !== expected || maxActiveScans !== 1) throw new Error(`${expected} scans did not execute serially with one active pipeline`);
+  if (trivyStarts.length !== expected || cloneStarts.length !== expected || cleanup.length !== expected) {
+    throw new Error(`expected ${expected} clone, scanner, and cleanup executions`);
   }
   const monitor = JSON.parse(fs.readFileSync(process.env.MONITOR_RESULT, "utf8"));
   if (monitor.maxObservedManagedGitProcesses > 1 || monitor.maxObservedManagedTrivyProcesses > 1 || monitor.maxObservedTrivyProcesses > 1) {

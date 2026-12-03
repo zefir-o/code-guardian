@@ -54,6 +54,9 @@ export async function main(): Promise<void> {
   const service = new ScanService(jobs, findings, unitOfWork, logger, randomUUID);
   const reportReader = new StreamJsonReportReader();
   const reports = new ReportProcessingService(reportReader, findings, logger);
+  const workspaces = new NodeWorkspaceManager();
+  const orphaned = await workspaces.sweepOrphaned();
+  logger.info("orphaned workspace sweep completed", { removed: orphaned });
   const recovered = await lifecycle.recoverInterruptedJobs();
   if (recovered > 0) {
     logger.warn("marked interrupted scans as failed after restart", { recovered });
@@ -75,8 +78,7 @@ export async function main(): Promise<void> {
       availability = new AlwaysAvailableScanner();
     }
 
-    const workspaces = new NodeWorkspaceManager();
-    const cloner = new GitRepositoryCloner(logger);
+    const cloner = new GitRepositoryCloner(logger, config.cloneTimeoutMs, config.cloneMaxBytes);
     const pipeline = new ScanPipeline(lifecycle, scanner, workspaces, cloner, reports, logger);
     workers = new WorkerPool(config.scanWorkers, lifecycle, pipeline, logger, availability);
     const readiness = new ReadinessService(jobs, () => workers?.acceptingWork ?? false);

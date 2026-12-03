@@ -116,6 +116,11 @@ case "${1:-}" in
   local)
     TRIVY_MODE=local run_workload local bash /app/scripts/memory/api-workload.sh local
     ;;
+  large-scan)
+    TRIVY_MODE=local run_workload large-scan env EXPECTED_SCAN_COUNT=1 \
+      REPOSITORY_URL="${LARGE_REPOSITORY_URL:-https://github.com/microsoft/vscode}" \
+      bash /app/scripts/memory/api-workload.sh local
+    ;;
   server)
     docker compose --profile server up -d --force-recreate --no-build trivy-server
     trap 'docker compose stop trivy-server >/dev/null 2>&1 || true; docker compose rm -f trivy-server >/dev/null 2>&1 || true' EXIT
@@ -125,6 +130,9 @@ case "${1:-}" in
   scanner-failure)
     run_workload scanner-failure bash /app/scripts/memory/failure-workload.sh scanner
     ;;
+  clone-limit)
+    CLONE_MAX_BYTES=1048576 run_workload clone-limit bash /app/scripts/memory/failure-workload.sh clone-limit
+    ;;
   disk-full)
     COMPOSE_PROFILES=verification COMPOSE_SERVICE=disk-full \
       RESULT_CONTAINER_PATH=/app/data/memory-evidence.json \
@@ -132,6 +140,7 @@ case "${1:-}" in
     ;;
   failures)
     "$0" scanner-failure
+    "$0" clone-limit
     "$0" disk-full
     ;;
   all)
@@ -143,7 +152,7 @@ case "${1:-}" in
     "$0" failures
     ;;
   *)
-    echo 'usage: app/scripts/memory/verify-wsl.sh build|missing-accounting|negative-control|limits|fixture|local|server|failures|all' >&2
+    echo 'usage: app/scripts/memory/verify-wsl.sh build|missing-accounting|negative-control|limits|fixture|local|large-scan|server|clone-limit|failures|all' >&2
     exit 2
     ;;
 esac

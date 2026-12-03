@@ -58,7 +58,7 @@ test("filters mixed values and writes exact and partial batches", async () => {
   assert.ok(store.scanIds.every((scanId) => scanId === "scan-batch"));
   assert.deepEqual(logger.entries.at(-1), {
     message: "report parsing completed",
-    fields: { scanId: "scan-batch", stored: 1001 },
+    fields: { scanId: "scan-batch", stored: 1001, skippedMalformedCritical: 0 },
   });
 });
 
@@ -75,15 +75,26 @@ test("does not write empty batches at an exact boundary or for an empty report",
   }
 });
 
-test("rejects malformed CRITICAL records instead of storing a partial final batch", async () => {
+test("skips and counts malformed CRITICAL records without losing valid findings", async () => {
   const store = new RecordingFindingStore();
+  const logger = new RecordingLogger();
   const service = new ReportProcessingService(
-    readerOf([createFinding(), { Severity: "CRITICAL", VulnerabilityID: "missing-fields" }]),
+    readerOf([
+      createFinding(),
+      { Severity: "CRITICAL", VulnerabilityID: "missing-fields" },
+      { ...createFinding({ VulnerabilityID: "CVE-2" }), FixedVersion: 42 },
+      { Severity: "HIGH", VulnerabilityID: "ignored" },
+    ]),
     store,
-    new RecordingLogger(),
+    logger,
   );
-  await assert.rejects(service.process("scan-1", "report.json"), /invalid required Trivy fields/);
-  assert.deepEqual(store.batches, []);
+
+  assert.equal(await service.process("scan-1", "report.json"), 1);
+  assert.deepEqual(store.batches, [1]);
+  assert.deepEqual(logger.entries.at(-1), {
+    message: "report parsing completed",
+    fields: { scanId: "scan-1", stored: 1, skippedMalformedCritical: 2 },
+  });
 });
 
 test("propagates reader failures", async () => {

@@ -4,6 +4,8 @@ export interface AppConfig {
   port: number;
   apiToken?: string;
   scanWorkers: number;
+  cloneTimeoutMs: number;
+  cloneMaxBytes: number;
   trivyMode: TrivyMode;
   trivyServers: string[];
   trivyToken?: string;
@@ -55,6 +57,22 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const errors: string[] = [];
   const port = parseInteger(env.PORT, "PORT", 3000, 1, 65535, errors);
   const scanWorkers = parseInteger(env.SCAN_WORKERS, "SCAN_WORKERS", 2, 1, 64, errors);
+  const cloneTimeoutMs = parseInteger(
+    env.CLONE_TIMEOUT_MS,
+    "CLONE_TIMEOUT_MS",
+    300_000,
+    1_000,
+    86_400_000,
+    errors,
+  );
+  const cloneMaxBytes = parseInteger(
+    env.CLONE_MAX_BYTES,
+    "CLONE_MAX_BYTES",
+    1024 ** 3,
+    1024 ** 2,
+    1024 ** 4,
+    errors,
+  );
   const trivyMode = env.TRIVY_MODE ?? "local";
   if (trivyMode !== "local" && trivyMode !== "server") {
     errors.push('TRIVY_MODE must be either "local" or "server"');
@@ -75,6 +93,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   return {
     port,
     scanWorkers,
+    cloneTimeoutMs,
+    cloneMaxBytes,
     trivyMode: trivyMode as TrivyMode,
     trivyServers,
     logLevel,

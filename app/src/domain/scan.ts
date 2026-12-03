@@ -3,6 +3,7 @@ export type ScanStatus = (typeof SCAN_STATUSES)[number];
 
 export const SCAN_ERROR_CODES = [
   "CLONE_TIMEOUT",
+  "CLONE_SIZE_EXCEEDED",
   "CLONE_FAILED",
   "SCAN_TIMEOUT",
   "SCAN_FAILED",

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-mode="${1:?scanner or preparation mode is required}"
-[[ "$mode" == "scanner" || "$mode" == "preparation" ]]
+mode="${1:?scanner, preparation, or clone-limit mode is required}"
+[[ "$mode" == "scanner" || "$mode" == "preparation" || "$mode" == "clone-limit" ]]
 work=/app/data/failure-check
 log="$work/service.log"
 rm -rf "$work"
@@ -14,6 +14,8 @@ if [[ "$mode" == "scanner" ]]; then
   chmod +x "$work/bin/trivy"
   export PATH="$work/bin:$PATH"
   expected_code=SCAN_FAILED
+elif [[ "$mode" == "clone-limit" ]]; then
+  expected_code=CLONE_SIZE_EXCEEDED
 else
   expected_code=WORKSPACE_PREPARATION_FAILED
 fi
@@ -72,8 +74,8 @@ FAILURE_LOG="$log" EXPECTED_CODE="$expected_code" node -e '
   });
   const failure = entries.find((entry) => entry.msg === "scan failed");
   if (failure?.errorCode !== process.env.EXPECTED_CODE) throw new Error("expected failure was not logged");
-  if (process.env.EXPECTED_CODE === "SCAN_FAILED" && !entries.some((entry) => entry.msg === "workspace cleanup completed")) {
-    throw new Error("scanner failure workspace was not cleaned");
+  if (process.env.EXPECTED_CODE !== "WORKSPACE_PREPARATION_FAILED" && !entries.some((entry) => entry.msg === "workspace cleanup completed")) {
+    throw new Error("failure workspace was not cleaned");
   }
   const workspace = "/workspace/code-guardian";
   if (fs.existsSync(workspace) && fs.readdirSync(workspace).length !== 0) throw new Error("failure workspace remains");

@@ -20,6 +20,15 @@ interface StreamArrayEntry {
 }
 
 export class StreamJsonReportReader implements ReportReader {
+  /**
+   * Walks parser tokens to select only Results[].Vulnerabilities[]. The stack
+   * distinguishes that path from unrelated nested arrays; streamArray then
+   * materializes one vulnerability at a time rather than a Results array.
+   *
+   * The one-entry PassThrough and acknowledgement form a backpressure queue:
+   * token production pauses until the consumer requests the next value. The
+   * finally block releases that queue and every stream on errors or early exit.
+   */
   async *readVulnerabilities(reportPath: string): AsyncGenerator<unknown> {
     const source = createReadStream(reportPath);
     const tokens = source.pipe(parser.asStream());

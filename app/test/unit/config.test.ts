@@ -7,6 +7,8 @@ test("loads defaults without optional tokens", () => {
   assert.deepEqual(loadConfig({}), {
     port: 3000,
     scanWorkers: 2,
+    cloneTimeoutMs: 300_000,
+    cloneMaxBytes: 1024 ** 3,
     trivyMode: "local",
     trivyServers: [],
     logLevel: "info",
@@ -18,6 +20,8 @@ test("loads explicit values and deduplicates server URLs", () => {
   assert.deepEqual(loadConfig({
     PORT: "8080",
     SCAN_WORKERS: "4",
+    CLONE_TIMEOUT_MS: "600000",
+    CLONE_MAX_BYTES: "2097152",
     TRIVY_MODE: "server",
     TRIVY_SERVERS: " http://one:4954,https://two:4954,http://one:4954 ",
     API_TOKEN: "api-secret",
@@ -26,6 +30,8 @@ test("loads explicit values and deduplicates server URLs", () => {
   }), {
     port: 8080,
     scanWorkers: 4,
+    cloneTimeoutMs: 600_000,
+    cloneMaxBytes: 2 * 1024 ** 2,
     trivyMode: "server",
     trivyServers: ["http://one:4954", "https://two:4954"],
     apiToken: "api-secret",
@@ -44,6 +50,8 @@ test("rejects invalid integer ranges and shapes", () => {
   for (const [name, values] of Object.entries({
     PORT: ["x", "1.5", "0", "65536", "-1"],
     SCAN_WORKERS: ["x", "1.5", "0", "65", "-1"],
+    CLONE_TIMEOUT_MS: ["x", "1.5", "999", "86400001", "-1"],
+    CLONE_MAX_BYTES: ["x", "1.5", "1048575", "1099511627777", "-1"],
   })) {
     for (const value of values) {
       assert.throws(() => loadConfig({ [name]: value }), new RegExp(`${name} must be an integer`));

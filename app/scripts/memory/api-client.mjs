@@ -3,7 +3,11 @@ import { writeFile } from "node:fs/promises";
 const baseUrl = process.env.API_BASE_URL ?? "http://127.0.0.1:3000";
 const repositoryUrl = process.env.REPOSITORY_URL ?? "https://github.com/OWASP/NodeGoat";
 const resultPath = process.env.API_RESULT_PATH ?? "/tmp/code-guardian-api-evidence.json";
+const scanCount = Number(process.env.SCAN_COUNT ?? 2);
 const timeoutMs = Number(process.env.API_TIMEOUT_MS ?? 40 * 60 * 1000);
+if (!Number.isInteger(scanCount) || scanCount < 1 || scanCount > 10) {
+  throw new Error("SCAN_COUNT must be an integer between 1 and 10");
+}
 
 async function submit() {
   const started = performance.now();
@@ -30,7 +34,7 @@ async function waitForCompletion(scanId) {
     if (body.status === "Failed") throw new Error(`scan ${scanId} failed: ${JSON.stringify(body)}`);
     if (body.status === "Finished") {
       if (!Array.isArray(body.criticalVulnerabilities)) throw new Error("finished result has no findings array");
-      if (body.criticalVulnerabilities.length === 0) throw new Error("real NodeGoat scan returned no CRITICAL findings");
+      if (body.criticalVulnerabilities.length === 0) throw new Error("real scan returned no CRITICAL findings");
       if (!body.criticalVulnerabilities.every((finding) => finding.Severity === "CRITICAL")) {
         throw new Error("finished result contains a non-CRITICAL finding");
       }
@@ -45,7 +49,7 @@ async function waitForCompletion(scanId) {
 }
 
 const submissions = [];
-for (let index = 0; index < 2; index += 1) submissions.push(await submit());
+for (let index = 0; index < scanCount; index += 1) submissions.push(await submit());
 const results = await Promise.all(submissions.map(({ scanId }) => waitForCompletion(scanId)));
 const evidence = { repositoryUrl, submissions, results };
 await writeFile(resultPath, `${JSON.stringify(evidence)}\n`);

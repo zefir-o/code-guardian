@@ -10,6 +10,7 @@ import {
   NodeWorkspaceManager,
 } from "../../src/infrastructure/filesystem/node-workspace-manager.js";
 import type { ScanWorkspace } from "../../src/service/ports/workspace-manager.js";
+import { temporaryDirectory } from "../helpers/temporary-directory.js";
 
 function scanId(): string {
   return `test-${randomUUID()}`;
@@ -49,6 +50,30 @@ test("cleans up repositories and report files", async (t) => {
   await manager.cleanup(workspace);
   await assert.rejects(stat(workspace.root), { code: "ENOENT" });
   await manager.cleanup(workspace);
+});
+
+test("sweeps orphaned workspaces and files from an isolated root", async (t) => {
+  const directory = await temporaryDirectory(t, "code-guardian-workspace-sweep-test-");
+  const baseRoot = join(directory, "workspaces");
+  const manager = new NodeWorkspaceManager(0, baseRoot);
+  const first = await manager.prepare("orphan-one");
+  const second = await manager.prepare("orphan-two");
+  await mkdir(first.cloneDir);
+  await writeFile(join(first.cloneDir, "stale.txt"), "stale");
+  const orphanFile = join(baseRoot, "orphan-file");
+  await writeFile(orphanFile, "stale");
+
+  assert.equal(await manager.sweepOrphaned(), 3);
+  for (const path of [first.root, second.root, orphanFile]) {
+    await assert.rejects(stat(path), { code: "ENOENT" });
+  }
+  assert.equal(await manager.sweepOrphaned(), 0);
+});
+
+test("returns zero when the startup sweep root does not exist", async (t) => {
+  const directory = await temporaryDirectory(t, "code-guardian-workspace-sweep-test-");
+  const manager = new NodeWorkspaceManager(0, join(directory, "missing"));
+  assert.equal(await manager.sweepOrphaned(), 0);
 });
 
 test("propagates operational preparation and cleanup errors", async (t) => {

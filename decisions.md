@@ -191,22 +191,46 @@ them; they are no longer accepted implementation behavior.
   README (including a two-server example), not shipped. Servers need their
   own memory budget (can be GBs) — never co-located with this service's
   constrained pod.
+- **Trivy process memory remains a high operational risk.** Streaming only
+  bounds report parsing; local Trivy, Git, Node, Prisma/SQLite, and page cache
+  share the pod cgroup. Post-change real API scans of local NodeGoat, local VS
+  Code, and server-mode NodeGoat reached `Finished` but exceeded the strict
+  199,999,488-byte effective peak limit by 24,576, 937,984, and 110,592 bytes
+  respectively. Maximum observed Trivy `VmHWM` was 77,045,760, 71,585,792, and
+  116,551,680 bytes. The README retains the full evidence and does not claim
+  arbitrary large-repository compliance or present server mode as a memory-
+  compliance workaround. Use representative measurements, appropriately sized
+  isolated scan workers, and a larger pod budget where required.
 
 ## Pipeline, memory, cleanup
 
 - `StreamJsonReportReader` uses `stream-json` with `streamArray` over
   `Results[].Vulnerabilities[]`, yielding one object at a time with
-  backpressure. Never `fs.readFile`/`JSON.parse` on results (pass/fail).
+  backpressure. A token stack selects that exact path, and a one-entry
+  acknowledgement queue pauses tokens until the consumer advances. Inline
+  reader documentation preserves these non-obvious invariants and early-exit
+  cleanup. Never `fs.readFile`/`JSON.parse` on results (pass/fail).
 - `ReportProcessingService` applies domain CRITICAL filtering and writes
-  bounded 500-item batches. Status polls load metadata only; finished results
-  use 500-row cursor pages and incremental Fastify JSON output. If a storage
-  read fails after response streaming begins, the response is aborted rather
-  than presented as a complete result.
+  bounded 500-item batches. Malformed CRITICAL records are skipped and counted
+  as `skippedMalformedCritical` in the completion log; malformed JSON and
+  reader/storage failures remain fatal to the scan. Status polls load metadata
+  only; finished results use 500-row cursor pages and incremental Fastify JSON
+  output. If a storage read fails after response streaming begins, the response
+  is aborted rather than presented as a complete result.
 - Each scan gets a workspace `os.tmpdir()/code-guardian/<scanId>/`; clone and
   JSON report live there and are deleted in a `finally` block on **every**
   outcome — success, Trivy failure, clone failure, disk-full, parse error.
+  Before job recovery, single-instance startup sweeps every orphaned entry
+  under the application-owned root, logs the count, and fails startup on sweep
+  errors.
 - Clone: `git clone --depth 1 --single-branch`, `GIT_TERMINAL_PROMPT=0`,
-  credential helpers disabled, 5-minute timeout.
+  credential helpers disabled. `CLONE_TIMEOUT_MS` defaults to 300,000 ms;
+  `CLONE_MAX_BYTES` defaults to 1 GiB. A streaming directory walk samples the
+  clone including `.git` every second and checks it again after Git exits.
+  Exceeding the cap aborts with `CLONE_SIZE_EXCEEDED`. This is an observed
+  logical-byte cap, not an instantaneous allocated-block quota: polling can
+  overshoot, so a hard disk ceiling still requires an external filesystem
+  quota/device.
 - Trivy execution timeout: 15 minutes. Disk-space pre-flight check before
   cloning.
 

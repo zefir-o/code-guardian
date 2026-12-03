@@ -87,9 +87,15 @@ Run the complete suite through WSL after building:
 bash app/scripts/memory/verify-wsl.sh all
 ```
 
-Individual commands are `missing-accounting`, `negative-control`, `limits`, `fixture`, `local`, `server`, and `failures`. Results are written as structured JSON under `tmp/memory-evidence/`. Every positive workload runs in a fresh container with anonymous database and workspace volumes; `disk-full` uses its verification tmpfs instead. The runner uses cgroup v2 `memory.max`, `memory.swap.max`, and `memory.peak`, with v1 limit/swap/`memory.max_usage_in_bytes` fallbacks. Docker's OOM and exit state are checked on the host. Missing accounting, incorrect enforcement, OOM, a peak above the effective limit, incorrect results, and incomplete cleanup all fail.
+Individual commands are `missing-accounting`, `negative-control`, `limits`, `fixture`, `local`, `large-scan`, `server`, and `failures`. Results are written as structured JSON under `tmp/memory-evidence/`. Every positive workload runs in a fresh container with anonymous database and workspace volumes; `disk-full` uses its verification tmpfs instead. The runner uses cgroup v2 `memory.max`, `memory.swap.max`, and `memory.peak`, with v1 limit/swap/`memory.max_usage_in_bytes` fallbacks. Docker's OOM and exit state are checked on the host. Missing accounting, incorrect enforcement, OOM, a peak above the effective limit, incorrect results, and incomplete cleanup all fail.
 
-The fixture command generates and parses a 525 MiB report using Node 24 directly, then removes the fixture and verifies temporary database cleanup. `local` and `server` each submit two real OWASP NodeGoat scans, require immediate `Queued` responses, poll to `Finished`, reject non-CRITICAL findings, and verify one active pipeline and one managed Git/Trivy subprocess. Git's internal helper processes are counted separately. `failures` verifies `SCAN_FAILED` with a deliberately failing Trivy executable and `WORKSPACE_PREPARATION_FAILED` with a profiled writable 1 MiB `/workspace` tmpfs.
+The fixture command generates and parses a 525 MiB report using Node 24 directly, then removes the fixture and verifies temporary database cleanup. `local` and `server` each submit two real OWASP NodeGoat scans, require immediate `Queued` responses, poll to `Finished`, reject non-CRITICAL findings, and verify one active pipeline and one managed Git/Trivy subprocess. Git's internal helper processes are counted separately. `failures` verifies `SCAN_FAILED` with a deliberately failing Trivy executable, `CLONE_SIZE_EXCEEDED` with a real clone capped at 1 MiB, and `WORKSPACE_PREPARATION_FAILED` with a profiled writable 1 MiB `/workspace` tmpfs. The process monitor records both sampled RSS and Trivy's Linux `VmHWM` high-water RSS.
+
+`large-scan` submits one real VS Code scan by default; set `LARGE_REPOSITORY_URL` to another accepted GitHub repository. It is intentionally not part of `all` because a functional `Finished` result can still have a failing resource verdict:
+
+```sh
+bash app/scripts/memory/verify-wsl.sh large-scan
+```
 
 For a manually managed server-mode run:
 
@@ -100,7 +106,23 @@ TRIVY_MODE=server TRIVY_SERVERS=http://trivy-server:4954 docker compose up -d ap
 
 The `trivy-server` container is outside the application's memory limit. Only the application, Git, Trivy client, and verification helpers are included in the application's peak; server memory is neither included nor claimed.
 
-### Measured evidence
+### Trivy and total-process memory — high risk
+
+Streaming the JSON report bounds the Node parser; it does **not** bound Trivy's own Go process, Git, Prisma/SQLite, or filesystem page cache. These processes share the same cgroup. A large repository can therefore exceed the pod budget or be OOM-killed even when report parsing is correct. `SCAN_WORKERS=1`, the shallow clone, and the clone byte cap reduce exposure but do not provide a per-process Trivy memory limit or a hard filesystem quota.
+
+Post-change measurements on 2026-12-03 used the same 200,000,000-byte/no-swap configuration, Trivy 0.77.0, Node 24.14.1, and Git 2.39.5. VS Code HEAD resolved immediately after the run was `9e8d4d5e7d2b868b246a161c90e9b9241496b018`.
+
+| Real API workload | Functional result | Maximum observed Trivy `VmHWM` | Whole-container peak | Headroom | Acceptance |
+| --- | --- | ---: | ---: | ---: | --- |
+| Two local NodeGoat scans | 12 CRITICAL each; Finished; cleanup | 77,045,760 bytes | 200,024,064 bytes | -24,576 bytes | `limit_exceeded` |
+| One local VS Code scan | 5 CRITICAL; Finished; cleanup | 71,585,792 bytes | 200,937,472 bytes | -937,984 bytes | `limit_exceeded` |
+| Two server-mode NodeGoat scans | 12 CRITICAL each; Finished; cleanup | 116,551,680 bytes | 200,110,080 bytes | -110,592 bytes | `limit_exceeded` |
+
+The VS Code run also observed Git RSS at 70,578,176 bytes and service RSS at 121,978,880 bytes. These are maxima from different samples and must not be summed as a simultaneous total. `VmHWM` is a per-process high-water mark; cgroup peak includes all processes and page cache. None of these runs was OOM-killed and all exited zero at the workload level, but **all failed the harness's strict whole-container peak check**. A `Finished` scan is therefore not memory-compliance evidence.
+
+Treat the current 200,000,000-byte setting as unproven for arbitrary or large repositories. For production, measure each representative workload, budget for Git and Trivy peaks as well as Node, keep workers at one until concurrency is measured, and increase the pod limit or move scanning to appropriately sized isolated workers. Server mode moves vulnerability matching to an external Trivy server, but the local Trivy client, clone, and report remain in this pod. Very large files, file counts, JSON tokens, and concurrent scans can still exceed the budget.
+
+### Earlier measured evidence
 
 Measured on 2026-12-02 with Docker Server 29.7.2, Compose 5.5.0, Node 24.14.1, Git 2.39.5, Prisma 6.19.0, and Trivy 0.77.0. The NodeGoat HEAD was `c5cb68a7084e4ae7dcc60e6a98768720a81841e8`; each API workload returned 12 CRITICAL findings per scan. The image contained vulnerability DB 2 updated at `2026-12-02T19:16:36Z` and Java DB 1 updated at `2026-12-02T01:00:23Z`.
 
@@ -111,9 +133,9 @@ Measured on 2026-12-02 with Docker Server 29.7.2, Compose 5.5.0, Node 24.14.1, G
 | Two server-mode NodeGoat scans | 12 CRITICAL each; cleanup; one active pipeline | 152,289,280 bytes | 47,710,208 bytes |
 | Deliberate over-limit allocation | OOM-killed; rejected | exit 137 | not applicable |
 
-The fixture peak includes filesystem page cache: after generation, the measured cgroup contained 757,760 anonymous bytes and 164,589,568 file-cache bytes. Its zero headroom is therefore not substituted with a final-RSS claim. The local baseline before database preloading peaked at 204,611,584 bytes and failed; the final preloaded configuration passed as shown above. A 32 MiB V8 cap was also rejected because Prisma migrations exhausted its heap.
+The fixture peak includes filesystem page cache: after generation, the measured cgroup contained 757,760 anonymous bytes and 164,589,568 file-cache bytes. Its zero headroom is therefore not substituted with a final-RSS claim. The local baseline before database preloading peaked at 204,611,584 bytes and failed; the preloaded configuration passed in that historical run as shown above. A 32 MiB V8 cap was also rejected because Prisma migrations exhausted its heap.
 
-These are reproducible results for the stated workloads and configuration, not a guarantee for arbitrary repositories or pathological JSON tokens. The separate 150 MiB self-test below constrains V8 old space only; it is not total-memory compliance evidence. Rerun and refresh this table after material runtime, scanner, worker, or report-processing changes.
+These are reproducible results for the stated historical workloads and configuration, not a guarantee for arbitrary repositories or pathological JSON tokens. The later real-scan results above supersede any assumption that the same configuration always passes. The separate 150 MiB self-test below constrains V8 old space only; it is not total-memory compliance evidence. Rerun and refresh these tables after material runtime, scanner, worker, or report-processing changes.
 
 ## API
 
@@ -143,7 +165,7 @@ The status is exactly one of `Queued`, `Scanning`, `Finished`, or `Failed`. Fail
 {"scanId":"<uuid>","status":"Failed","errorCode":"CLONE_TIMEOUT","error":"repository clone timed out after 300000 ms"}
 ```
 
-The failure codes are `CLONE_TIMEOUT`, `CLONE_FAILED`, `SCAN_TIMEOUT`, `SCAN_FAILED`, `REPORT_PROCESSING_FAILED`, `WORKSPACE_PREPARATION_FAILED`, `WORKSPACE_CLEANUP_FAILED`, `SCAN_ABORTED`, `SERVICE_RESTARTED`, and `SELF_TEST_FAILED`. Non-failed results omit both failure fields. Finished results include `criticalVulnerabilities`; every finding has `VulnerabilityID`, `PkgName`, `InstalledVersion`, `FixedVersion`, `Title`, and `Severity`.
+The failure codes are `CLONE_TIMEOUT`, `CLONE_SIZE_EXCEEDED`, `CLONE_FAILED`, `SCAN_TIMEOUT`, `SCAN_FAILED`, `REPORT_PROCESSING_FAILED`, `DISK_FULL`, `WORKSPACE_PREPARATION_FAILED`, `WORKSPACE_CLEANUP_FAILED`, `SCAN_ABORTED`, `SERVICE_RESTARTED`, and `SELF_TEST_FAILED`. Non-failed results omit both failure fields. Finished results include `criticalVulnerabilities`; every finding has `VulnerabilityID`, `PkgName`, `InstalledVersion`, `FixedVersion`, `Title`, and `Severity`.
 
 Other endpoints:
 
@@ -159,6 +181,8 @@ When `API_TOKEN` is set, every endpoint except `GET /health` requires `Authoriza
 | `PORT` | `3000` | HTTP port, from 1 to 65535. |
 | `API_TOKEN` | unset | Optional bearer token for API and readiness requests. |
 | `SCAN_WORKERS` | `2` | Concurrent scan workers, from 1 to 64. |
+| `CLONE_TIMEOUT_MS` | `300000` | Clone deadline in milliseconds, from 1,000 to 86,400,000. |
+| `CLONE_MAX_BYTES` | `1073741824` | Maximum observed clone size in bytes (1 GiB), from 1 MiB to 1 TiB; includes `.git`. |
 | `TRIVY_MODE` | `local` | `local` or `server`. |
 | `TRIVY_SERVERS` | empty | Comma-separated HTTP(S) Trivy server URLs; required in server mode. |
 | `TRIVY_TOKEN` | unset | Token passed to the Trivy client through its environment, never through command-line arguments. |
@@ -179,9 +203,13 @@ Invalid configuration stops startup with a descriptive error. Logs are structure
 
 Domain and service code do not import transport or infrastructure implementations. Job metadata, findings, and audit have separate APIs; state changes and their audit events commit in one Prisma transaction through `ScanUnitOfWork`. Worker scheduling depends on `ScannerAvailability`, not the Trivy server pool.
 
-Each job uses `os.tmpdir()/code-guardian/<scanId>/`. The pipeline checks free disk space before cloning, uses a shallow non-interactive Git clone, gives Trivy a 15-minute timeout, and removes the whole workspace in `finally` on success or failure. Clone and scanner commands use argument arrays with no shell.
+Before recovering jobs or starting workers, startup removes every orphaned entry under the application-owned `os.tmpdir()/code-guardian/` root and logs the removal count. A sweep failure stops startup. This relies on the documented single-instance deployment; never run a second active instance against the same workspace root.
 
-The report reader consumes `Results[].Vulnerabilities[]` incrementally with `stream-json` and applies backpressure to object delivery. The application report service performs domain filtering for `Severity === "CRITICAL"` and writes batches of 500. It never calls `fs.readFile` or `JSON.parse` on report content.
+Each job uses `os.tmpdir()/code-guardian/<scanId>/`. The pipeline checks free disk space before cloning, uses a shallow non-interactive Git clone, gives Trivy a 15-minute timeout, and removes the whole workspace in `finally` on success or failure. Clone and scanner commands use argument arrays with no shell. `CLONE_TIMEOUT_MS` configures the clone deadline.
+
+`CLONE_MAX_BYTES` is enforced by a once-per-second directory walk during cloning and again after Git exits. Oversize clones abort with `CLONE_SIZE_EXCEEDED`; the walk streams directory entries and counts logical file bytes, including `.git`. Polling cannot prevent a fast writer from temporarily exceeding the observed byte cap, and logical bytes are not allocated disk blocks. Use an externally enforced workspace filesystem quota when a hard instantaneous disk ceiling is required.
+
+The report reader consumes only `Results[].Vulnerabilities[]` incrementally with `stream-json`. Its token stack selects that exact path, a nested `streamArray` materializes one vulnerability at a time, and a one-entry acknowledgement queue applies consumer backpressure. Inline documentation in `app/src/infrastructure/report/stream-json-report-reader.ts` explains these invariants and early-exit cleanup. The application report service performs domain filtering for `Severity === "CRITICAL"` and writes batches of 500. Malformed CRITICAL records are skipped rather than failing the job; the `report parsing completed` log includes `skippedMalformedCritical` alongside `stored`. Invalid JSON and reader/storage failures still fail the scan. The pipeline never calls `fs.readFile` or `JSON.parse` on report content.
 
 Status polls read only job metadata. Finished responses retrieve findings in stable cursor pages of 500 and stream the existing full `criticalVulnerabilities` JSON array incrementally, without creating an all-findings array in the service or Fastify. A storage failure after streaming starts aborts the response; clients must reject truncated JSON rather than accepting partial findings.
 

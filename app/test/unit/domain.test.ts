@@ -61,7 +61,7 @@ test("normalizes optional nullable CRITICAL fields", () => {
   );
 });
 
-test("rejects malformed required and optional CRITICAL fields", () => {
+test("returns undefined for malformed required and optional CRITICAL fields", () => {
   const base = {
     VulnerabilityID: "CVE-1",
     PkgName: "pkg",
@@ -70,18 +70,12 @@ test("rejects malformed required and optional CRITICAL fields", () => {
   };
   for (const field of ["VulnerabilityID", "PkgName", "InstalledVersion"] as const) {
     for (const value of [undefined, null, 1, {}]) {
-      assert.throws(
-        () => criticalVulnerabilityFromUnknown({ ...base, [field]: value }),
-        /invalid required Trivy fields/,
-      );
+      assert.equal(criticalVulnerabilityFromUnknown({ ...base, [field]: value }), undefined);
     }
   }
   for (const field of ["FixedVersion", "Title"] as const) {
     for (const value of [1, false, {}]) {
-      assert.throws(
-        () => criticalVulnerabilityFromUnknown({ ...base, [field]: value }),
-        /invalid required Trivy fields/,
-      );
+      assert.equal(criticalVulnerabilityFromUnknown({ ...base, [field]: value }), undefined);
     }
   }
 });

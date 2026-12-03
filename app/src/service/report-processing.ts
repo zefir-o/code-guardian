@@ -1,4 +1,7 @@
-import { criticalVulnerabilityFromUnknown } from "../domain/critical-vulnerability.js";
+import {
+  criticalVulnerabilityFromUnknown,
+  isCriticalVulnerabilityRecord,
+} from "../domain/critical-vulnerability.js";
 import type { CriticalVulnerability } from "../domain/scan.js";
 import type { FindingStore } from "./ports/finding-store.js";
 import type { Logger } from "./ports/logger.js";
@@ -18,9 +21,13 @@ export class ReportProcessingService {
     this.logger.info("report parsing started", { scanId, reportPath });
     let batch: CriticalVulnerability[] = [];
     let stored = 0;
+    let skippedMalformedCritical = 0;
     for await (const value of this.reader.readVulnerabilities(reportPath)) {
       const finding = criticalVulnerabilityFromUnknown(value);
-      if (!finding) continue;
+      if (!finding) {
+        if (isCriticalVulnerabilityRecord(value)) skippedMalformedCritical += 1;
+        continue;
+      }
       batch.push(finding);
       if (batch.length >= this.batchSize) {
         await this.findings.appendBatch(scanId, batch);
@@ -32,7 +39,7 @@ export class ReportProcessingService {
       await this.findings.appendBatch(scanId, batch);
       stored += batch.length;
     }
-    this.logger.info("report parsing completed", { scanId, stored });
+    this.logger.info("report parsing completed", { scanId, stored, skippedMalformedCritical });
     return stored;
   }
 }

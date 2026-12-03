@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { GitRepositoryCloner, CLONE_TIMEOUT_MS } from "../../src/infrastructure/git/git-repository-cloner.js";
+import { GitRepositoryCloner, CLONE_MAX_BYTES, CLONE_TIMEOUT_MS } from "../../src/infrastructure/git/git-repository-cloner.js";
 import { runCommand, type CommandRunner } from "../../src/infrastructure/process/run-command.js";
 import { LocalTrivyScanner, TRIVY_TIMEOUT_MS } from "../../src/infrastructure/scanner/local-trivy-scanner.js";
 import { ScanFailureError } from "../../src/service/errors.js";
@@ -265,7 +265,7 @@ test("propagates a real clone timeout to terminal state and cleans up once", asy
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const child = new FakeChild();
   const runner: CommandRunner = (options) => runCommand(options, () => child);
-  const cloner = new GitRepositoryCloner(silentLogger, CLONE_TIMEOUT_MS, runner);
+  const cloner = new GitRepositoryCloner(silentLogger, CLONE_TIMEOUT_MS, CLONE_MAX_BYTES, runner);
   const harness = pipelineHarness({ cloner });
   const completion = harness.pipeline.run(job);
   await waitForChild(child);

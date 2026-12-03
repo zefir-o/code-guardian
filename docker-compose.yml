@@ -8,6 +8,8 @@ services:
     image: code-guardian:node24.14.1-trivy0.77.0
     environment:
       SCAN_WORKERS: "1"
+      CLONE_TIMEOUT_MS: ${CLONE_TIMEOUT_MS:-300000}
+      CLONE_MAX_BYTES: ${CLONE_MAX_BYTES:-1073741824}
       TRIVY_MODE: ${TRIVY_MODE:-local}
       TRIVY_SERVERS: ${TRIVY_SERVERS:-}
       TRIVY_TOKEN: ${TRIVY_TOKEN:-}
