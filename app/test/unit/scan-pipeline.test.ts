@@ -6,6 +6,7 @@ import { runCommand, type CommandRunner } from "../../src/infrastructure/process
 import { LocalTrivyScanner, TRIVY_TIMEOUT_MS } from "../../src/infrastructure/scanner/local-trivy-scanner.js";
 import { ScanFailureError } from "../../src/service/errors.js";
 import type { JobStatusUpdate } from "../../src/service/ports/job-store.js";
+import type { Logger, LogFields } from "../../src/service/ports/logger.js";
 import type { RepositoryCloner } from "../../src/service/ports/repository-cloner.js";
 import type { Scanner } from "../../src/service/ports/scanner.js";
 import type { ScanWorkspace, WorkspaceManager } from "../../src/service/ports/workspace-manager.js";
@@ -39,6 +40,7 @@ interface HarnessOverrides {
 function pipelineHarness(overrides: HarnessOverrides = {}) {
   const events: string[] = [];
   const transitions: Array<{ id: string; update: JobStatusUpdate }> = [];
+  const errorLogs: Array<{ message: string; fields?: LogFields }> = [];
   let cleanups = 0;
   const lifecycle = {
     async transitionStatus(id: string, update: JobStatusUpdate): Promise<void> {
@@ -77,8 +79,14 @@ function pipelineHarness(overrides: HarnessOverrides = {}) {
       return overrides.process ? overrides.process(scanId, reportPath) : 0;
     },
   } as unknown as ReportProcessingService;
-  const pipeline = new ScanPipeline(lifecycle, scanner, workspaces, cloner, reports, silentLogger);
-  return { pipeline, events, transitions, cleanupCount: () => cleanups };
+  const logger: Logger = {
+    ...silentLogger,
+    error(message, fields) {
+      errorLogs.push({ message, fields });
+    },
+  };
+  const pipeline = new ScanPipeline(lifecycle, scanner, workspaces, cloner, reports, logger);
+  return { pipeline, events, transitions, errorLogs, cleanupCount: () => cleanups };
 }
 
 test("runs every stage in order, finalizes, and cleans up once", async () => {
@@ -139,6 +147,34 @@ test("maps preparation, clone, scan, report, and finalization failures", async (
   }
 });
 
+test("classifies direct and wrapped ENOSPC errors as DISK_FULL", async () => {
+  const direct = Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+  const wrapped = new ScanFailureError(
+    { code: "CLONE_FAILED", message: "repository clone failed: no space left on device" },
+    { cause: new Error("failed to start git", { cause: direct }) },
+  );
+
+  for (const error of [direct, wrapped]) {
+    const harness = pipelineHarness({ async clone() { throw error; } });
+    await harness.pipeline.run(job);
+    const update = harness.transitions[0]?.update;
+    assert.ok(update?.status === "Failed");
+    assert.equal(update.failure.code, "DISK_FULL");
+    assert.equal(update.failure.message, error.message);
+    assert.equal(harness.cleanupCount(), 1);
+  }
+});
+
+test("stops classifying cyclic error causes", async () => {
+  const error: { cause?: unknown } = {};
+  error.cause = error;
+  const harness = pipelineHarness({ async clone() { throw error; } });
+  await harness.pipeline.run(job);
+  const update = harness.transitions[0]?.update;
+  assert.ok(update?.status === "Failed");
+  assert.equal(update.failure.code, "CLONE_FAILED");
+});
+
 test("preserves adapter failure codes and truncates long messages", async () => {
   const timeout = pipelineHarness({
     async clone() {
@@ -177,6 +213,38 @@ test("turns cleanup failure after success into WORKSPACE_CLEANUP_FAILED", async 
   assert.ok(failure?.status === "Failed");
   assert.equal(failure.failure.code, "WORKSPACE_CLEANUP_FAILED");
   assert.equal(failure.failure.message, "workspace cleanup failed: permission denied");
+  assert.equal(harness.cleanupCount(), 1);
+});
+
+test("contains primary Failed transition rejection, logs it, and cleans up once", async () => {
+  const harness = pipelineHarness({
+    async scan() { throw new Error("scanner failed"); },
+    async transitionStatus(_id, update) {
+      if (update.status === "Failed") throw new Error("persistence unavailable");
+    },
+  });
+  await assert.doesNotReject(harness.pipeline.run(job));
+  assert.deepEqual(harness.transitions.map(({ update }) => update.status), ["Failed"]);
+  assert.deepEqual(harness.errorLogs.at(-1), {
+    message: "scan failure persistence failed",
+    fields: { scanId: job.id, errorCode: "SCAN_FAILED", error: "persistence unavailable" },
+  });
+  assert.equal(harness.cleanupCount(), 1);
+});
+
+test("contains cleanup Failed transition rejection without another terminal transition", async () => {
+  const harness = pipelineHarness({
+    async cleanup() { throw new Error("permission denied"); },
+    async transitionStatus(_id, update) {
+      if (update.status === "Failed") throw new Error("persistence unavailable");
+    },
+  });
+  await assert.doesNotReject(harness.pipeline.run(job));
+  assert.deepEqual(harness.transitions.map(({ update }) => update.status), ["Finished", "Failed"]);
+  assert.deepEqual(harness.errorLogs.at(-1), {
+    message: "scan failure persistence failed",
+    fields: { scanId: job.id, errorCode: "WORKSPACE_CLEANUP_FAILED", error: "persistence unavailable" },
+  });
   assert.equal(harness.cleanupCount(), 1);
 });
 

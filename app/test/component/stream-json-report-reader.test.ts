@@ -32,6 +32,31 @@ test("reads vulnerabilities from every result in order", async (t) => {
   );
 });
 
+test("emits a giant vulnerability and its successor intact and in order", async (t) => {
+  const giantDescription = `BEGIN:${"x".repeat(128 * 1024)}:END`;
+  const following = { VulnerabilityID: "following", Title: "normal element" };
+  const path = await report(t, {
+    Results: [{
+      Vulnerabilities: [
+        { VulnerabilityID: "giant", Description: giantDescription },
+        following,
+      ],
+    }],
+  });
+
+  const values = await collect(new StreamJsonReportReader().readVulnerabilities(path));
+  assert.equal(values.length, 2);
+  const giant = values[0];
+  assert.ok(typeof giant === "object" && giant !== null);
+  assert.ok("VulnerabilityID" in giant && giant.VulnerabilityID === "giant");
+  assert.ok("Description" in giant && typeof giant.Description === "string");
+  assert.equal(giant.Description.length, giantDescription.length);
+  assert.ok(giant.Description.startsWith("BEGIN:"));
+  assert.ok(giant.Description.endsWith(":END"));
+  assert.equal(giant.Description, giantDescription);
+  assert.deepEqual(values[1], following);
+});
+
 test("ignores empty, missing, nested, and unrelated arrays", async (t) => {
   const path = await report(t, {
     Results: [

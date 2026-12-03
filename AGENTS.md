@@ -76,7 +76,7 @@ The assignment establishes the following stack:
 - **Trivy**, installed locally or run through Docker, as the scanning engine.
 - **OWASP NodeGoat** as the repository to fork for the exercise.
 
-No exact Node.js, TypeScript, parser-library, framework, or package-manager versions are specified, and no dependencies are installed in this directory. Confirm the actual manifests before using any framework or library-specific convention.
+The assignment does not prescribe exact Node.js, TypeScript, parser-library, framework, or package-manager versions. Application and benchmark dependencies are installed in `app/node_modules/` and `bench/node_modules/`; consult `app/package.json` and `bench/package.json` for declared versions and the corresponding `package-lock.json` files and installed trees for resolved versions before using any framework or library-specific convention.
 
 Optional extensions in the brief are:
 
@@ -161,6 +161,6 @@ For the optional React client, verify submission, two-second polling, and result
 
 ## Delivery and deployment expectations
 
-The assignment requires submission as a public GitHub repository. `README.md` now documents local installation, configuration, API use, Trivy server pools, and the memory self-test; no public remote has been configured by the implementation work.
+The assignment requires submission as a public GitHub repository. `README.md` now documents local installation, configuration, API use, Trivy server pools, and the memory self-test. The configured GitHub `origin` is `git@github.com:zefir-o/code-guardian.git`; its visibility is not established by local Git configuration.
 
 There is no Kubernetes manifest or production deployment process. The constrained Kubernetes pod remains a runtime assumption. Root Docker Compose configuration and WSL acceptance checks are implemented for local verification; passing evidence must cover every documented workload before the configuration is called compliant.
