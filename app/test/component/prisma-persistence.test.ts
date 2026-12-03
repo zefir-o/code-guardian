@@ -58,6 +58,16 @@ test("Prisma stores preserve job, finding, audit, transaction, and recovery beha
     assert.deepEqual(fullFinalPage.findings, pageTwo.findings);
     assert.ok(fullFinalPage.nextCursor);
     assert.deepEqual(await findings.getPage("first", fullFinalPage.nextCursor, 1), { findings: [] });
+    const keysetPlan = await prisma.$queryRaw<Array<{ detail: string }>>`
+      EXPLAIN QUERY PLAN
+      SELECT id FROM vulnerabilities
+      WHERE jobId = ${"first"} AND id > ${1}
+      ORDER BY id ASC LIMIT ${2}
+    `;
+    assert.match(
+      keysetPlan.map((step) => step.detail).join("\n"),
+      /USING (?:COVERING )?INDEX "?vulnerabilities_jobId_id_idx"?/,
+    );
     await assert.rejects(findings.getPage("first", undefined, 0), /limit must be positive/);
     await assert.rejects(findings.getPage("first", "not-a-cursor", 2), /invalid finding cursor/);
     await assert.rejects(findings.getPage("first", "0", 2), /invalid finding cursor/);

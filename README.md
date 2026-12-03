@@ -282,9 +282,11 @@ curl -X POST http://localhost:3000/api/graphql \
   -d '{"query":"query($id: ID!, $cursor: String) { scan(id: $id, limit: 200, cursor: $cursor) { id status error errorCode criticalVulnerabilities { VulnerabilityID PkgName InstalledVersion FixedVersion Title Severity } nextCursor } }","variables":{"id":"<uuid>"}}'
 ```
 
-For the next page, set the `cursor` variable to the returned `nextCursor`. GraphQL finished results are always bounded: `limit` defaults to 500 and accepts 1–500, while `cursor` must be a positive safe-integer decimal string. A final page returns `nextCursor: null` when selected. `Queued`, `Scanning`, and `Failed` scans return metadata without reading findings and have `criticalVulnerabilities: null`; failed scans expose `error` and `errorCode` when available.
+For the next page, set the `cursor` variable to the returned `nextCursor`. GraphQL finished results are always bounded: `limit` defaults to 500 and accepts 1–500, while `cursor` must be a positive safe-integer decimal string. A null `limit` or `cursor` is treated as omitted. A final page returns `nextCursor: null` when selected. Metadata-only selections do not read findings, including for `Finished` scans. `Queued`, `Scanning`, and `Failed` finding-page queries have `criticalVulnerabilities: null`; failed scans expose `error` and `errorCode` when available.
 
-Malformed documents, unknown fields, and invalid variables return standard GraphQL `errors` without executing the operation. Resolver errors use `extensions.code`: `BAD_USER_INPUT` for repository, ID, or pagination input, `NOT_FOUND` when `data.scan` is null for an unknown ID, and `INTERNAL_SERVER_ERROR` for sanitized unexpected failures. When `API_TOKEN` is configured, add `Authorization: Bearer <API_TOKEN>` to GraphQL requests just as for REST and readiness requests.
+Each GraphQL operation may contain at most 10 root fields and one `submitScan` mutation. Finding-page selections across all `scan` fields and nested `criticalVulnerabilities` aliases share a budget of 500 findings per operation. Documents may not exceed nesting depth 50, including fragment references. Requests exceeding these limits are rejected before execution.
+
+Malformed documents, unknown fields, and invalid variables return standard GraphQL `errors` without executing the operation. Resolver errors use `extensions.code`: `BAD_USER_INPUT` for repository, ID, pagination, or operation-cost input, `NOT_FOUND` when `data.scan` is null for an unknown ID, and `INTERNAL_SERVER_ERROR` for sanitized unexpected failures. When `API_TOKEN` is configured, add `Authorization: Bearer <API_TOKEN>` to GraphQL requests just as for REST and readiness requests.
 
 Other endpoints:
 

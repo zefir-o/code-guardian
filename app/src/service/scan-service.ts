@@ -25,6 +25,13 @@ export interface ScanMetadataResult {
   error?: string;
 }
 
+export interface FinishedScanMetadataResult {
+  scanId: string;
+  status: "Finished";
+}
+
+export type ScanMetadata = ScanMetadataResult | FinishedScanMetadataResult;
+
 export interface FinishedScanResult {
   scanId: string;
   status: "Finished";
@@ -55,6 +62,17 @@ export class ScanService {
     const validation = validateGithubRepositoryUrl(repositoryUrl);
     if ("error" in validation) throw new InvalidRepositoryUrlError(validation.error);
     return this.submissions.submit(validation.repositoryUrl);
+  }
+
+  async getScanMetadata(scanId: string): Promise<ScanMetadata | undefined> {
+    const job = await this.readOperations.run(() => this.jobs.getJob(scanId));
+    if (!job) return undefined;
+    return {
+      scanId: job.id,
+      status: job.status,
+      ...(job.status === "Failed" && job.errorCode ? { errorCode: job.errorCode } : {}),
+      ...(job.status === "Failed" && job.error ? { error: job.error } : {}),
+    };
   }
 
   async getScan(scanId: string, page?: ScanPageOptions): Promise<ScanResult | undefined> {

@@ -19,6 +19,7 @@ interface GraphqlOverrides {
   logger?: FastifyBaseLogger;
   submitScan?: ScanService["submitScan"];
   getScan?: ScanService["getScan"];
+  getScanMetadata?: ScanService["getScanMetadata"];
   isReady?: ReadinessService["isReady"];
 }
 
@@ -31,6 +32,10 @@ async function graphqlServer(t: TestContext, overrides: GraphqlOverrides = {}): 
     async getScan(scanId: string, page?: ScanPageOptions): Promise<ScanResult | undefined> {
       if (overrides.getScan) return overrides.getScan(scanId, page);
       throw new Error("unexpected status query");
+    },
+    async getScanMetadata(scanId: string): ReturnType<ScanService["getScanMetadata"]> {
+      if (overrides.getScanMetadata) return overrides.getScanMetadata(scanId);
+      throw new Error("unexpected metadata query");
     },
   } as unknown as ScanService;
   const readiness = {
@@ -69,6 +74,10 @@ test("GraphQL rejects malformed documents, unknown fields, and invalid variables
       serviceCalls += 1;
       return undefined;
     },
+    async getScanMetadata() {
+      serviceCalls += 1;
+      return undefined;
+    },
   });
   const requests = [
     { query: "mutation { submitScan(repositoryUrl: \"https://github.com/owner/repo\") { id }" },
@@ -86,6 +95,152 @@ test("GraphQL rejects malformed documents, unknown fields, and invalid variables
     assert.equal(result.data, undefined);
   }
   assert.equal(serviceCalls, 0);
+});
+
+test("GraphQL rejects excessive root fields, finding fan-out, and mutations before service calls", async (t) => {
+  let serviceCalls = 0;
+  const app = await graphqlServer(t, {
+    async submitScan() {
+      serviceCalls += 1;
+      return { scanId: "unexpected", status: "Queued" };
+    },
+    async getScan(scanId) {
+      serviceCalls += 1;
+      return { scanId, status: "Finished", criticalVulnerabilities: [] };
+    },
+    async getScanMetadata(scanId) {
+      serviceCalls += 1;
+      return { scanId, status: "Queued" };
+    },
+  });
+  const aliases = Array.from({ length: 11 }, (_, index) =>
+    `scan${index}: scan(id: "scan-${index}") { id status }`);
+  const requests = [
+    {
+      query: `{ ${aliases.join("\n")} }`,
+      expectedMessage: "at most 10 root fields",
+    },
+    {
+      query: `
+        query($limit: Int!) {
+          first: scan(id: "first", limit: $limit) { ...FindingPage }
+          second: scan(id: "second", limit: $limit) { ...FindingPage }
+        }
+        fragment FindingPage on Scan { criticalVulnerabilities { VulnerabilityID } }
+      `,
+      variables: { limit: 300 },
+      expectedMessage: "at most 500 findings in total",
+    },
+    {
+      query: `
+        {
+          scan(id: "nested", limit: 300) {
+            first: criticalVulnerabilities { VulnerabilityID }
+            ...SecondFindingPage
+          }
+        }
+        fragment SecondFindingPage on Scan {
+          second: criticalVulnerabilities { VulnerabilityID }
+        }
+      `,
+      expectedMessage: "at most 500 findings in total",
+    },
+    {
+      query: `
+        {
+          scan(id: "merged", limit: 300) {
+            id
+            criticalVulnerabilities { VulnerabilityID }
+          }
+          scan(id: "merged", limit: 300) {
+            status
+            second: criticalVulnerabilities { VulnerabilityID }
+          }
+        }
+      `,
+      expectedMessage: "at most 500 findings in total",
+    },
+    {
+      query: `mutation {
+        first: submitScan(repositoryUrl: "https://github.com/owner/first") { id }
+        second: submitScan(repositoryUrl: "https://github.com/owner/second") { id }
+      }`,
+      expectedMessage: "at most 1 mutation",
+    },
+  ];
+  for (const request of requests) {
+    const response = await graphqlRequest(app, request.query, request.variables);
+    assert.equal(response.statusCode, 200, response.body);
+    const result = response.json();
+    assert.equal(result.data, undefined, response.body);
+    assert.equal(result.errors[0].extensions.code, "BAD_USER_INPUT", response.body);
+    assert.match(result.errors[0].message, new RegExp(request.expectedMessage));
+  }
+  assert.equal(serviceCalls, 0);
+});
+
+test("GraphQL rejects deeply nested inline and named fragments without executing resolvers", async (t) => {
+  let serviceCalls = 0;
+  const app = await graphqlServer(t, {
+    async getScan() {
+      serviceCalls += 1;
+      return undefined;
+    },
+    async getScanMetadata() {
+      serviceCalls += 1;
+      return undefined;
+    },
+  });
+  let inlineSelection = "id";
+  for (let index = 0; index < 2_000; index += 1) {
+    inlineSelection = `... on Scan { ${inlineSelection} }`;
+  }
+  const namedFragments = Array.from({ length: 2_000 }, (_, index) =>
+    index === 1_999
+      ? `fragment Fragment${index} on Scan { id }`
+      : `fragment Fragment${index} on Scan { ...Fragment${index + 1} }`);
+  const unusedFragments = Array.from({ length: 2_000 }, (_, index) =>
+    index === 1_999
+      ? `fragment Unused${index} on Scan { id }`
+      : `fragment Unused${index} on Scan { ...Unused${index + 1} }`);
+  const queries = [
+    `{ scan(id: "deep") { ${inlineSelection} } }`,
+    `{ scan(id: "deep") { ...Fragment0 } } ${namedFragments.join("\n")}`,
+    `{ scan(id: "deep") { id } } ${unusedFragments.join("\n")}`,
+    `{ scan(id: "deep") { id } }
+      fragment CycleA on Scan { ...CycleB }
+      fragment CycleB on Scan { ...CycleA }`,
+  ];
+  for (const query of queries) {
+    const response = await graphqlRequest(app, query);
+    assert.equal(response.statusCode, 200, response.body);
+    const result = response.json();
+    assert.equal(result.data, undefined, response.body);
+    assert.equal(result.errors[0].extensions.code, "BAD_USER_INPUT", response.body);
+    assert.match(result.errors[0].message, /nesting depth 50/);
+  }
+  assert.equal(serviceCalls, 0);
+});
+
+test("GraphQL bounds repeated fragment DAG expansion and preserves valid results", async (t) => {
+  let metadataCalls = 0;
+  const app = await graphqlServer(t, {
+    async getScanMetadata(scanId) {
+      metadataCalls += 1;
+      return { scanId, status: "Finished" };
+    },
+  });
+  const fragments = Array.from({ length: 47 }, (_, index) =>
+    index === 46
+      ? `fragment Wide${index} on Scan { id }`
+      : `fragment Wide${index} on Scan { ...Wide${index + 1} ...Wide${index + 1} }`);
+  const response = await graphqlRequest(
+    app,
+    `{ scan(id: "wide") { ...Wide0 } } ${fragments.join("\n")}`,
+  );
+  assert.equal(response.statusCode, 200, response.body);
+  assert.deepEqual(response.json(), { data: { scan: { id: "wide" } } });
+  assert.equal(metadataCalls, 1);
 });
 
 test("GraphQL submitScan maps immediate Queued submissions and applies shared repository validation", async (t) => {
@@ -247,8 +402,48 @@ test("GraphQL scan forwards explicit limits and cursors and omits a final nextCu
   assert.deepEqual(pages, [{ limit: 1 }, { limit: 1, cursor: "41" }]);
 });
 
+test("GraphQL treats literal and variable null pagination arguments as omitted", async (t) => {
+  const pages: ScanPageOptions[] = [];
+  const app = await graphqlServer(t, {
+    async getScan(scanId, page) {
+      assert.equal(scanId, "finished");
+      assert.ok(page);
+      pages.push(page);
+      return { scanId, status: "Finished", criticalVulnerabilities: [] };
+    },
+  });
+  const selection = "{ id status criticalVulnerabilities { VulnerabilityID } nextCursor }";
+  const responses = [
+    await graphqlRequest(
+      app,
+      `{ scan(id: "finished", limit: null, cursor: null) ${selection} }`,
+    ),
+    await graphqlRequest(
+      app,
+      `query($limit: Int, $cursor: String) {
+        scan(id: "finished", limit: $limit, cursor: $cursor) ${selection}
+      }`,
+      { limit: null, cursor: null },
+    ),
+  ];
+  for (const response of responses) {
+    assert.equal(response.statusCode, 200, response.body);
+    assert.deepEqual(response.json(), {
+      data: {
+        scan: {
+          id: "finished",
+          status: "Finished",
+          criticalVulnerabilities: [],
+          nextCursor: null,
+        },
+      },
+    });
+  }
+  assert.deepEqual(pages, [{ limit: 500 }, { limit: 500 }]);
+});
+
 test("GraphQL scan reports unknown IDs without reading findings", async (t) => {
-  const app = await graphqlServer(t, { async getScan() { return undefined; } });
+  const app = await graphqlServer(t, { async getScanMetadata() { return undefined; } });
   const response = await graphqlRequest(app, "{ scan(id: \"missing\") { id status } }");
   assert.equal(response.statusCode, 200, response.body);
   const result = response.json();
@@ -261,6 +456,10 @@ test("GraphQL scan rejects invalid IDs and pagination before service calls", asy
   let serviceCalls = 0;
   const app = await graphqlServer(t, {
     async getScan() {
+      serviceCalls += 1;
+      return undefined;
+    },
+    async getScanMetadata() {
       serviceCalls += 1;
       return undefined;
     },
@@ -376,9 +575,11 @@ test("GraphQL submits and retrieves a scan end to end through the real service",
     async ping() {},
   };
   const finding = createFinding({ VulnerabilityID: "CVE-E2E" });
+  let findingReads = 0;
   const findings: FindingStore = {
     appendBatch: unused,
     async getPage(scanId, cursor, limit) {
+      findingReads += 1;
       assert.equal(scanId, "e2e-scan");
       assert.equal(cursor, undefined);
       assert.equal(limit, 1);
@@ -414,6 +615,16 @@ test("GraphQL submits and retrieves a scan end to end through the real service",
   const queuedJob = jobsById.get("e2e-scan");
   assert.ok(queuedJob);
   jobsById.set(queuedJob.id, { ...queuedJob, status: "Finished" });
+  const metadata = await graphqlRequest(app, `
+    query { scan(id: "e2e-scan") { ...ScanMetadata } }
+    fragment ScanMetadata on Scan { id status }
+  `);
+  assert.equal(metadata.statusCode, 200, metadata.body);
+  assert.deepEqual(metadata.json(), {
+    data: { scan: { id: "e2e-scan", status: "Finished" } },
+  });
+  assert.equal(findingReads, 0);
+
   const finished = await graphqlRequest(
     app,
     `{
@@ -434,4 +645,5 @@ test("GraphQL submits and retrieves a scan end to end through the real service",
       },
     },
   });
+  assert.equal(findingReads, 1);
 });
