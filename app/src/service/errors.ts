@@ -7,6 +7,13 @@ export class InvalidRepositoryUrlError extends Error {
   }
 }
 
+export class ScanSubmissionOverloadError extends Error {
+  constructor() {
+    super("scan submission backlog is full");
+    this.name = "ScanSubmissionOverloadError";
+  }
+}
+
 export class ScanFailureError extends Error {
   constructor(
     readonly failure: ScanFailure,

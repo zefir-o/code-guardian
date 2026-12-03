@@ -4,7 +4,7 @@ import pino from "pino";
 
 import { buildHttpServer, HTTP_MAX_CONNECTIONS } from "../../src/controller/http-server.js";
 import type { FastifyInstance } from "fastify";
-import { InvalidRepositoryUrlError } from "../../src/service/errors.js";
+import { InvalidRepositoryUrlError, ScanSubmissionOverloadError } from "../../src/service/errors.js";
 import type { ReadinessService } from "../../src/service/readiness-service.js";
 import type { ScanPageOptions, ScanResult, ScanService } from "../../src/service/scan-service.js";
 import { createFinding } from "../helpers/factories.js";
@@ -82,6 +82,20 @@ test("returns exact 202 and domain-driven 400 responses", async (t) => {
   });
   assert.equal(rejected.statusCode, 400);
   assert.deepEqual(rejected.json(), { error: "repositoryUrl must use https" });
+});
+
+test("returns 503 with Retry-After and a stable body when submissions are overloaded", async (t) => {
+  const app = await httpServer(t, {
+    async submitScan() { throw new ScanSubmissionOverloadError(); },
+  });
+  const response = await app.inject({
+    method: "POST",
+    url: "/api/scan",
+    payload: { repositoryUrl: "https://github.com/owner/repo" },
+  });
+  assert.equal(response.statusCode, 503);
+  assert.equal(response.headers["retry-after"], "1");
+  assert.deepEqual(response.json(), { error: "scan submission backlog is full" });
 });
 
 test("keeps health public and enforces bearer authentication everywhere else", async (t) => {

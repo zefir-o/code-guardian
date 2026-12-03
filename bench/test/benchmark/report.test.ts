@@ -3,6 +3,8 @@ import test from "node:test";
 
 import { RunMetrics } from "../../src/metrics.js";
 import { buildRunReport, compareRunReports, executeCompareCommand, executeReportCommand, redactSecrets } from "../../src/report.js";
+import { runBenchmark } from "../../src/runner.js";
+import type { BenchmarkTransport } from "../../src/transport.js";
 import { benchmarkConfig, benchmarkEnvironment, temporaryBenchmarkStore } from "../helpers/benchmark.js";
 
 async function storedRun(store: Awaited<ReturnType<typeof temporaryBenchmarkStore>>, id: string, failed: boolean) {
@@ -40,7 +42,7 @@ test("run reports include aggregates, caveats, JSON evidence, and redact secrets
   const before = await store.getRun("baseline");
   const report = await buildRunReport(store, "baseline");
   assert.equal(report.id, "baseline");
-  assert.equal(report.aggregates.requested, 2);
+  assert.equal(report.aggregates?.requested, 2);
   assert.equal(report.outcomeCounts.length, 2);
   assert.deepEqual(report.categoryCounts, { credentials: 1, "github-nonexistent": 1 });
   assert.equal(report.memory.kernelPeakBytes, "150");
@@ -93,6 +95,50 @@ test("baseline comparisons report units and deltas with optional budget exit sta
   assert.equal(budgeted.exitCode, 1);
   assert.match(budgeted.output, /Budget violation:/);
   assert.deepEqual(await store.listRuns(), before);
+});
+
+test("report commands preserve a stored declared-budget failure on later invocations", async (t) => {
+  const store = await temporaryBenchmarkStore(t);
+  const transport: BenchmarkTransport = {
+    submit: async () => ({ status: 400, body: { error: "invalid" } }),
+    poll: async () => { throw new Error("unexpected poll"); },
+    health: async () => ({ status: 200, body: { status: "ok" } }),
+  };
+  const result = await runBenchmark(benchmarkConfig({ profile: "validation", cases: 1, realScans: 0, minThroughput: 1_000_000 }), {
+    store, transport, runId: "budget-failure", fatalCondition: async () => null,
+  });
+  assert.equal(result.state, "Completed");
+  assert.equal(result.exitCode, 1);
+
+  for (const json of [true, false]) {
+    const report = await executeReportCommand({ operation: "report", runId: "budget-failure", databaseUrl: store.databaseUrl, json });
+    assert.equal(report.exitCode, 1, "a later report must retain the original budget failure");
+    if (json) {
+      const parsed = JSON.parse(report.output) as { aggregates: { budgets: { declared: boolean; passed: boolean; violations: string[] } } };
+      assert.deepEqual(parsed.aggregates.budgets, { declared: true, passed: false, violations: parsed.aggregates.budgets.violations });
+    }
+  }
+});
+
+test("running and early-failed runs render human and JSON reports without fabricated metrics", async (t) => {
+  const store = await temporaryBenchmarkStore(t);
+  await store.createRun("still-running", benchmarkConfig(), benchmarkEnvironment);
+  await store.createRun("early-failure", benchmarkConfig(), benchmarkEnvironment);
+  await store.finishRun("early-failure", "Failed", { failureClass: "harness-error" }, "bootstrap failed");
+
+  for (const runId of ["still-running", "early-failure"]) {
+    assert.equal((await buildRunReport(store, runId)).aggregates, null);
+    const human = await executeReportCommand({ operation: "report", runId, databaseUrl: store.databaseUrl, json: false });
+    assert.equal(human.exitCode, 1);
+    assert.match(human.output, /Metrics: unavailable/);
+    assert.doesNotMatch(human.output, /throughput=/);
+    const json = await executeReportCommand({ operation: "report", runId, databaseUrl: store.databaseUrl, json: true });
+    assert.equal(json.exitCode, 1);
+    const parsed = JSON.parse(json.output) as { state: string; aggregates: unknown; terminalError: string | null };
+    assert.equal(parsed.state, runId === "still-running" ? "Running" : "Failed");
+    assert.equal(parsed.aggregates, null);
+    if (runId === "early-failure") assert.equal(parsed.terminalError, "bootstrap failed");
+  }
 });
 
 test("secret redaction handles nested credentials without hiding category counters", () => {

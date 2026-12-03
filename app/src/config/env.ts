@@ -1,3 +1,5 @@
+import { sanitizeUrlForLog } from "../service/url-sanitizer.js";
+
 export type TrivyMode = "local" | "server";
 
 export interface AppConfig {
@@ -5,8 +7,10 @@ export interface AppConfig {
   apiToken?: string;
   scanWorkers: number;
   apiConcurrency: number;
+  apiMaxPendingSubmissions: number;
   cloneTimeoutMs: number;
   cloneMaxBytes: number;
+  reportMaxVulnerabilityBytes: number;
   trivyMode: TrivyMode;
   trivyServers: string[];
   trivyToken?: string;
@@ -45,10 +49,10 @@ function parseServers(value: string | undefined, errors: string[]): string[] {
     try {
       const url = new URL(server);
       if (url.protocol !== "http:" && url.protocol !== "https:") {
-        errors.push(`TRIVY_SERVERS entry must use http or https: ${server}`);
+        errors.push(`TRIVY_SERVERS entry must use http or https: ${sanitizeUrlForLog(server)}`);
       }
     } catch {
-      errors.push(`TRIVY_SERVERS entry is not a valid URL: ${server}`);
+      errors.push(`TRIVY_SERVERS entry is not a valid URL: ${sanitizeUrlForLog(server)}`);
     }
   }
   return [...new Set(servers)];
@@ -59,6 +63,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const port = parseInteger(env.PORT, "PORT", 3000, 1, 65535, errors);
   const scanWorkers = parseInteger(env.SCAN_WORKERS, "SCAN_WORKERS", 2, 1, 64, errors);
   const apiConcurrency = parseInteger(env.API_CONCURRENCY, "API_CONCURRENCY", 16, 1, 1_024, errors);
+  const apiMaxPendingSubmissions = parseInteger(
+    env.API_MAX_PENDING_SUBMISSIONS,
+    "API_MAX_PENDING_SUBMISSIONS",
+    1_024,
+    1,
+    1_000_000,
+    errors,
+  );
   const cloneTimeoutMs = parseInteger(
     env.CLONE_TIMEOUT_MS,
     "CLONE_TIMEOUT_MS",
@@ -73,6 +85,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     1024 ** 3,
     1024 ** 2,
     1024 ** 4,
+    errors,
+  );
+  const reportMaxVulnerabilityBytes = parseInteger(
+    env.REPORT_MAX_VULNERABILITY_BYTES,
+    "REPORT_MAX_VULNERABILITY_BYTES",
+    1024 ** 2,
+    1,
+    1024 ** 3,
     errors,
   );
   const trivyMode = env.TRIVY_MODE ?? "local";
@@ -96,8 +116,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     port,
     scanWorkers,
     apiConcurrency,
+    apiMaxPendingSubmissions,
     cloneTimeoutMs,
     cloneMaxBytes,
+    reportMaxVulnerabilityBytes,
     trivyMode: trivyMode as TrivyMode,
     trivyServers,
     logLevel,

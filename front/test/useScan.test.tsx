@@ -76,4 +76,47 @@ describe("useScan", () => {
     );
     expect(result.current.scans.map((entry) => entry.scan.status)).toEqual(["Scanning", "Finished"]);
   });
+
+  it("times out a stalled poll and recovers through bounded retry without unmounting", async () => {
+    vi.useFakeTimers();
+    let pollAttempts = 0;
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ scanId: "scan-1", status: "Queued" }))
+      .mockImplementation((_input, init) => {
+        pollAttempts += 1;
+        if (pollAttempts === 2) {
+          return Promise.resolve(jsonResponse({ scanId: "scan-1", status: "Finished", criticalVulnerabilities: [] }));
+        }
+        return new Promise<Response>((_resolve, reject) => {
+          const signal = init?.signal;
+          const abort = () => reject(signal?.reason);
+          if (signal?.aborted) abort();
+          else signal?.addEventListener("abort", abort, { once: true });
+        });
+      });
+    vi.stubGlobal("fetch", fetchMock);
+    const { result } = renderHook(() => useScan());
+
+    await act(async () => {
+      await result.current.startScan("https://github.com/owner/repository");
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(pollAttempts).toBe(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    expect(result.current.requestError).toMatch(/timed out.*Retrying in 2 seconds/);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(pollAttempts).toBe(2);
+    expect(result.current.selectedScan?.status).toBe("Finished");
+    expect(result.current.requestError).toBeNull();
+    expect(vi.getTimerCount()).toBe(0);
+  });
 });

@@ -92,7 +92,7 @@ function pipelineHarness(overrides: HarnessOverrides = {}) {
 test("runs every stage in order, finalizes, and cleans up once", async () => {
   const harness = pipelineHarness();
   await harness.pipeline.run(job);
-  assert.deepEqual(harness.events, ["prepare", "clone", "scan", "report", "transition:Finished", "cleanup"]);
+  assert.deepEqual(harness.events, ["prepare", "clone", "scan", "report", "cleanup", "transition:Finished"]);
   assert.equal(harness.cleanupCount(), 1);
 });
 
@@ -205,11 +205,12 @@ test("maps non-adapter failures to SCAN_ABORTED when aborted", async () => {
   assert.equal(update.failure.code, "SCAN_ABORTED");
 });
 
-test("turns cleanup failure after success into WORKSPACE_CLEANUP_FAILED", async () => {
+test("turns cleanup failure after otherwise successful stages into Failed without publishing Finished", async () => {
   const harness = pipelineHarness({ async cleanup() { throw new Error("permission denied"); } });
   await harness.pipeline.run(job);
-  assert.deepEqual(harness.transitions.map(({ update }) => update.status), ["Finished", "Failed"]);
-  const failure = harness.transitions[1]?.update;
+  assert.deepEqual(harness.events, ["prepare", "clone", "scan", "report", "cleanup", "transition:Failed"]);
+  assert.deepEqual(harness.transitions.map(({ update }) => update.status), ["Failed"]);
+  const failure = harness.transitions[0]?.update;
   assert.ok(failure?.status === "Failed");
   assert.equal(failure.failure.code, "WORKSPACE_CLEANUP_FAILED");
   assert.equal(failure.failure.message, "workspace cleanup failed: permission denied");
@@ -232,7 +233,7 @@ test("contains primary Failed transition rejection, logs it, and cleans up once"
   assert.equal(harness.cleanupCount(), 1);
 });
 
-test("contains cleanup Failed transition rejection without another terminal transition", async () => {
+test("contains cleanup Failed transition rejection without publishing Finished", async () => {
   const harness = pipelineHarness({
     async cleanup() { throw new Error("permission denied"); },
     async transitionStatus(_id, update) {
@@ -240,7 +241,7 @@ test("contains cleanup Failed transition rejection without another terminal tran
     },
   });
   await assert.doesNotReject(harness.pipeline.run(job));
-  assert.deepEqual(harness.transitions.map(({ update }) => update.status), ["Finished", "Failed"]);
+  assert.deepEqual(harness.transitions.map(({ update }) => update.status), ["Failed"]);
   assert.deepEqual(harness.errorLogs.at(-1), {
     message: "scan failure persistence failed",
     fields: { scanId: job.id, errorCode: "WORKSPACE_CLEANUP_FAILED", error: "persistence unavailable" },

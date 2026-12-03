@@ -33,7 +33,7 @@ export class HttpBenchmarkTransport implements BenchmarkTransport {
   private async request(path: string, init: RequestInit, signal: AbortSignal): Promise<BenchmarkHttpResponse> {
     const headers = new Headers(init.headers);
     if (this.bearerToken !== undefined) headers.set("authorization", `Bearer ${this.bearerToken}`);
-    const response = await fetch(`${this.target}${path}`, { ...init, headers, signal });
+    const response = await fetch(`${this.target}${path}`, { ...init, headers, redirect: "error", signal });
     const text = await limitedResponseText(response, this.maximumResponseBytes);
     if (text.length === 0) return { status: response.status, body: null };
     try {

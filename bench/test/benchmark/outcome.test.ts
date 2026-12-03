@@ -4,7 +4,7 @@ import test, { type TestContext } from "node:test";
 import { corpusCaseAt, generateCorpus, type CorpusCase } from "../../src/corpus.js";
 import { executeBenchmarkCase } from "../../src/outcome.js";
 import { Semaphore, type BenchmarkClock, type SchedulerContext } from "../../src/scheduler.js";
-import type { BenchmarkHttpResponse, BenchmarkTransport } from "../../src/transport.js";
+import { HttpBenchmarkTransport, type BenchmarkHttpResponse, type BenchmarkTransport } from "../../src/transport.js";
 import { benchmarkConfig } from "../helpers/benchmark.js";
 
 interface OutcomeResult {
@@ -186,4 +186,49 @@ test("fake transport and clock distinguish request, scan, and infrastructure fai
   };
   const infrastructure = await executeBenchmarkCase(invalid, unavailable, benchmarkConfig(), context());
   assert.equal(infrastructure.failureClass, "infrastructure-error");
+});
+
+test("scan timeout aborts a nested poll that remains pending until cancellation", async () => {
+  let pollSignal: AbortSignal | undefined;
+  const pending: BenchmarkTransport = {
+    submit: async () => ({ status: 202, body: { scanId: "scan", status: "Queued" } }),
+    poll: (_scanId, signal) => new Promise<BenchmarkHttpResponse>((_resolve, reject) => {
+      pollSignal = signal;
+      const abort = () => reject(abortError());
+      if (signal.aborted) abort();
+      else signal.addEventListener("abort", abort, { once: true });
+    }),
+    health: async () => ({ status: 200, body: { status: "ok" } }),
+  };
+  const clock = new OutcomeClock();
+  const promise = executeBenchmarkCase(
+    realScanCase("github-valid"),
+    pending,
+    benchmarkConfig({ requestTimeoutMs: 5_000, scanTimeoutMs: 500 }),
+    context(clock),
+  );
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.ok(pollSignal);
+  await clock.advance(500);
+
+  const result = await promise;
+  assert.equal(result.failureClass, "timeout-scan");
+  assert.equal(result.skipReason, undefined);
+  assert.equal(result.scanId, "scan");
+  assert.equal(pollSignal.aborted, true);
+});
+
+test("HTTP transport turns redirects into controlled errors without following them", async (t) => {
+  const requests: string[] = [];
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    requests.push(String(input));
+    assert.equal(init?.redirect, "error");
+    throw new TypeError("fetch failed: redirect mode is error");
+  });
+  const transport = new HttpBenchmarkTransport("http://127.0.0.1:3000");
+
+  const result = await executeBenchmarkCase(realScanCase("github-valid"), transport, benchmarkConfig(), context());
+  assert.equal(result.failureClass, "infrastructure-error");
+  assert.equal(result.scanId, undefined);
+  assert.deepEqual(requests, ["http://127.0.0.1:3000/api/scan"]);
 });

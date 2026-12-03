@@ -133,11 +133,58 @@ test("kernel peak above the effective limit fails the memory verdict", async (t)
   await store.recordResourceSamples("over-limit", [{
     containerId: "container", timestamp: new Date(0), elapsedMs: 0, cgroupCurrentBytes: 100n, cgroupPeakBytes: 201n,
     configuredLimit: 200n, effectiveLimit: 200n, accountingStatus: "available",
+  }, {
+    containerId: "container", timestamp: new Date(1_000), elapsedMs: 1_000, accountingStatus: "unavailable",
   }]);
   const evidence = await store.resourceEvidence("over-limit");
   assert.equal(evidence.verdict, "limit-exceeded");
   assert.equal(evidence.headroomBytes, "-1");
   assert.match(evidence.caveats.join(" "), /exceeds the effective cgroup limit/);
+});
+
+test("import offsets advance only after durable full and partial batches", async (t) => {
+  for (const count of [100, 2]) {
+    const store = await temporaryBenchmarkStore(t);
+    const runId = `retry-${count}`;
+    await store.createRun(runId, benchmarkConfig(), benchmarkEnvironment);
+    const directory = await temporaryDirectory(t, `benchmark-jsonl-retry-${count}-`);
+    const path = join(directory, "samples.jsonl");
+    const samples = Array.from({ length: count }, (_, index) => sample(new Date(index * 1_000).toISOString(), 100_000_000, 150_000_000));
+    await writeFile(path, samples.map((entry) => `${JSON.stringify(entry)}\n`).join(""));
+    const persist = store.recordResourceSamples.bind(store);
+    let fail = true;
+    store.recordResourceSamples = async (id, batch) => {
+      if (fail) {
+        fail = false;
+        throw new Error("injected persistence failure");
+      }
+      await persist(id, batch);
+    };
+    const importer = new ResourceSampleImporter(path);
+
+    await assert.rejects(importer.importNew(store, runId), /injected persistence failure/);
+    assert.equal(await store.client.benchmarkResourceSample.count({ where: { runId } }), 0);
+    assert.deepEqual(await importer.importNew(store, runId), { imported: count, accountingStatus: "available" });
+    assert.equal(await store.client.benchmarkResourceSample.count({ where: { runId } }), count);
+    assert.deepEqual(await importer.importNew(store, runId), { imported: 0, accountingStatus: "available" });
+    assert.equal(await store.client.benchmarkResourceSample.count({ where: { runId } }), count);
+  }
+});
+
+test("parse failures retry from the last durable sample without loss", async (t) => {
+  const store = await temporaryBenchmarkStore(t);
+  await store.createRun("parse-retry", benchmarkConfig(), benchmarkEnvironment);
+  const path = join(await temporaryDirectory(t, "benchmark-jsonl-parse-retry-"), "samples.jsonl");
+  const first = sample("2026-01-01T00:00:00.000Z", 100_000_000, 150_000_000);
+  const second = sample("2026-01-01T00:00:01.000Z", 120_000_000, 160_000_000);
+  await writeFile(path, `${JSON.stringify(first)}\nnot-json\n`);
+  const importer = new ResourceSampleImporter(path);
+
+  await assert.rejects(importer.importNew(store, "parse-retry"), /JSON/);
+  assert.equal(await store.client.benchmarkResourceSample.count(), 0);
+  await writeFile(path, `${JSON.stringify(first)}\n${JSON.stringify(second)}\n`);
+  assert.deepEqual(await importer.importNew(store, "parse-retry"), { imported: 2, accountingStatus: "available" });
+  assert.equal(await store.client.benchmarkResourceSample.count(), 2);
 });
 
 test("sampler shell launcher has valid syntax", () => {

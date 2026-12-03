@@ -1,4 +1,5 @@
 import type { Logger } from "../../service/ports/logger.js";
+import { sanitizeUrlForLog } from "../../service/url-sanitizer.js";
 
 interface ServerState {
   url: string;
@@ -125,7 +126,7 @@ export class TrivyServerPool {
       const versions = new Map<string, string[]>();
       for (const server of healthy) {
         const urls = versions.get(server.updatedAt ?? "") ?? [];
-        urls.push(server.url);
+        urls.push(sanitizeUrlForLog(server.url));
         versions.set(server.updatedAt ?? "", urls);
       }
       if (versions.size > 1) {
@@ -140,6 +141,7 @@ export class TrivyServerPool {
   }
 
   private async probe(server: ServerState): Promise<void> {
+    const logUrl = sanitizeUrlForLog(server.url);
     try {
       const health = await fetch(`${server.url}/healthz`, { signal: AbortSignal.timeout(5000) });
       if (!health.ok) throw new Error(`healthz returned ${health.status}`);
@@ -149,7 +151,7 @@ export class TrivyServerPool {
       if (!isVersionResponse(body)) {
         server.healthy = false;
         server.updatedAt = undefined;
-        this.logger.warn("Trivy server vulnerability database is not ready", { server: server.url });
+        this.logger.warn("Trivy server vulnerability database is not ready", { server: logUrl });
         return;
       }
       server.healthy = true;
@@ -157,9 +159,10 @@ export class TrivyServerPool {
     } catch (error) {
       server.healthy = false;
       server.updatedAt = undefined;
+      const message = error instanceof Error ? error.message : String(error);
       this.logger.warn("Trivy server health probe failed", {
-        server: server.url,
-        error: error instanceof Error ? error.message : String(error),
+        server: logUrl,
+        error: message.replaceAll(server.url, logUrl.replace(/\/+$/, "")),
       });
     }
   }

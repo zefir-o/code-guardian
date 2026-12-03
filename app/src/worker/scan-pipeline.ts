@@ -89,9 +89,6 @@ export class ScanPipeline {
       });
       stage = "report";
       await this.reports.process(job.id, workspace.reportPath);
-      stage = "finalization";
-      await this.lifecycle.transitionStatus(job.id, { status: "Finished" });
-      this.logger.info("scan finished", { scanId: job.id });
     } catch (error) {
       failed = true;
       const failure = classifyFailure(error, stage, signal);
@@ -107,10 +104,22 @@ export class ScanPipeline {
           const message = `workspace cleanup failed: ${errorMessage(error)}`;
           this.logger.error("workspace cleanup failed", { scanId: job.id, error: message });
           if (!failed) {
+            failed = true;
             await this.persistFailure(job.id, { code: "WORKSPACE_CLEANUP_FAILED", message });
           }
         }
       }
+    }
+    if (failed) return;
+
+    stage = "finalization";
+    try {
+      await this.lifecycle.transitionStatus(job.id, { status: "Finished" });
+      this.logger.info("scan finished", { scanId: job.id });
+    } catch (error) {
+      const failure = classifyFailure(error, stage, signal);
+      this.logger.error("scan failed", { scanId: job.id, errorCode: failure.code, error: failure.message });
+      await this.persistFailure(job.id, failure);
     }
   }
 }

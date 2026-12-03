@@ -77,6 +77,78 @@ test("interrupted fixed-count run resumes original configuration without duplica
   assert.equal(submissions, 12);
 });
 
+test("resume cannot create a second accepted job after an interrupted real scan", async (t) => {
+  const store = await temporaryBenchmarkStore(t);
+  const controller = new AbortController();
+  let submissions = 0;
+  const interruptedTransport: BenchmarkTransport = {
+    submit: async (testCase) => {
+      submissions += 1;
+      return { status: 202, body: { scanId: `scan-${testCase.ordinal}`, status: "Queued" } };
+    },
+    poll: (_scanId, signal) => new Promise<BenchmarkHttpResponse>((_resolve, reject) => {
+      signal.addEventListener("abort", () => reject(abortError()), { once: true });
+      controller.abort();
+    }),
+    health: async () => ({ status: 200, body: { status: "ok" } }),
+  };
+  const config = benchmarkConfig({ profile: "real-scan", cases: 2, realScans: 1, batchSize: 1, concurrency: 1 });
+  const interrupted = await runBenchmark(config, {
+    store,
+    transport: interruptedTransport,
+    signal: controller.signal,
+    runId: "resume-real-scan",
+    fatalCondition: async () => null,
+  });
+
+  assert.equal(interrupted.state, "Interrupted", JSON.stringify(interrupted.summary));
+  assert.equal(submissions, 1);
+  assert.equal(await store.countConsumedRealScans("resume-real-scan"), 1);
+  const persisted = await store.client.benchmarkCase.findFirst({ where: { runId: "resume-real-scan" } });
+  assert.equal(persisted?.skipReason, "interrupted-in-flight");
+  assert.equal(persisted?.scanId, "scan-0");
+
+  const resumed = await resumeBenchmark("resume-real-scan", store.databaseUrl, {
+    store,
+    transport: transport(() => { submissions += 1; }),
+    fatalCondition: async () => null,
+  });
+  assert.equal(resumed.state, "Completed", JSON.stringify(resumed.summary));
+  assert.equal(submissions, 1, "the real-scan cap must survive resume");
+  assert.equal(resumed.summary?.jobsCreated, 1);
+  assert.equal(await store.countCases("resume-real-scan"), 2);
+});
+
+test("memory exceedance fails a run even with incomplete samples while inconclusive evidence alone does not", async (t) => {
+  const store = await temporaryBenchmarkStore(t);
+  for (const scenario of [
+    { id: "memory-exceeded", peak: 201n, verdict: "limit-exceeded", state: "CompletedWithFailures", exitCode: 1 },
+    { id: "memory-incomplete", peak: 150n, verdict: "inconclusive", state: "Completed", exitCode: 0 },
+  ] as const) {
+    const sampledTransport: BenchmarkTransport = {
+      ...transport(),
+      submit: async () => {
+        await store.recordResourceSamples(scenario.id, [{
+          containerId: "container", timestamp: new Date(0), elapsedMs: 0,
+          cgroupPeakBytes: scenario.peak, effectiveLimit: 200n, accountingStatus: "available",
+        }, {
+          containerId: "container", timestamp: new Date(1_000), elapsedMs: 1_000, accountingStatus: "unavailable",
+        }]);
+        return { status: 400, body: { error: "invalid" } };
+      },
+    };
+    const result = await runBenchmark(benchmarkConfig({ profile: "validation", cases: 1, realScans: 0, concurrency: 1 }), {
+      store,
+      transport: sampledTransport,
+      runId: scenario.id,
+      fatalCondition: async () => null,
+    });
+    assert.equal(result.state, scenario.state, JSON.stringify(result.summary));
+    assert.equal(result.exitCode, scenario.exitCode);
+    assert.equal((await store.resourceEvidence(scenario.id)).verdict, scenario.verdict);
+  }
+});
+
 test("disk-budget and fatal target stops leave durable accurate state", async (t) => {
   const store = await temporaryBenchmarkStore(t);
   await runBenchmark(benchmarkConfig({ profile: "validation", cases: 20, realScans: 0, maxDatabaseBytes: 1, batchSize: 2, concurrency: 1 }), {

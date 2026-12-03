@@ -48,7 +48,7 @@ export async function executeBenchmarkCase(
       context.scans.use(async () => {
         while (true) {
           if (signal.aborted) throw abortError();
-          const poll = await withTimeout(Math.min(config.requestTimeoutMs, remaining(context)), "request", context, (pollSignal) => transport.poll(acceptedScanId, pollSignal));
+          const poll = await withTimeout(Math.min(config.requestTimeoutMs, remaining(context)), "request", context, (pollSignal) => transport.poll(acceptedScanId, pollSignal), signal);
           pollCount += 1;
           if (poll.status >= 500) return { response: poll, infrastructure: true };
           if (poll.status !== 200) return { response: poll, infrastructure: false };
@@ -127,12 +127,17 @@ export async function withTimeout<T>(
   kind: "request" | "scan",
   context: SchedulerContext,
   operation: (signal: AbortSignal) => Promise<T>,
+  parentSignal?: AbortSignal,
 ): Promise<T> {
   if (milliseconds <= 0) throw new BenchmarkTimeoutError(kind);
   const controller = new AbortController();
   const timerController = new AbortController();
   const abort = () => controller.abort();
-  context.signal.addEventListener("abort", abort, { once: true });
+  const signals = parentSignal === undefined || parentSignal === context.signal ? [context.signal] : [context.signal, parentSignal];
+  for (const signal of signals) {
+    if (signal.aborted) controller.abort();
+    else signal.addEventListener("abort", abort, { once: true });
+  }
   let timer: Promise<never> | undefined;
   try {
     timer = context.clock.sleep(milliseconds, timerController.signal).then(() => {
@@ -141,7 +146,7 @@ export async function withTimeout<T>(
     });
     return await Promise.race([operation(controller.signal), timer]);
   } finally {
-    context.signal.removeEventListener("abort", abort);
+    for (const signal of signals) signal.removeEventListener("abort", abort);
     timerController.abort();
     void timer?.catch(() => undefined);
   }

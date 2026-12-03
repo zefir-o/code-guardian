@@ -1,3 +1,4 @@
+import { ScanSubmissionOverloadError } from "./errors.js";
 import type { IdGenerator } from "./ports/id-generator.js";
 import type { Logger } from "./ports/logger.js";
 import type { ScanUnitOfWork } from "./ports/unit-of-work.js";
@@ -19,17 +20,26 @@ export class ScanSubmissionBatcher {
   private readonly pending: PendingSubmission[] = [];
   private scheduled = false;
   private writing: Promise<void> = Promise.resolve();
+  private occupied = 0;
 
   constructor(
     private readonly unitOfWork: ScanUnitOfWork,
     private readonly generateId: IdGenerator,
     private readonly logger: Logger,
     private readonly batchSize = SUBMISSION_BATCH_SIZE,
+    private readonly maxPendingSubmissions = 1_024,
   ) {
     if (!Number.isInteger(batchSize) || batchSize < 1) throw new Error("submission batch size must be positive");
+    if (!Number.isInteger(maxPendingSubmissions) || maxPendingSubmissions < 1) {
+      throw new Error("maximum pending submissions must be positive");
+    }
   }
 
   submit(repositoryUrl: string): Promise<ScanSubmission> {
+    if (this.occupied >= this.maxPendingSubmissions) {
+      return Promise.reject(new ScanSubmissionOverloadError());
+    }
+    this.occupied += 1;
     return new Promise<ScanSubmission>((resolve, reject) => {
       this.pending.push({ repositoryUrl, resolve, reject });
       this.schedule();
@@ -72,6 +82,8 @@ export class ScanSubmissionBatcher {
       });
     } catch (error) {
       for (const request of batch) request.reject(error);
+    } finally {
+      this.occupied -= batch.length;
     }
   }
 }

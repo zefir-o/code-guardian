@@ -23,6 +23,7 @@ import { ReadinessService } from "./service/readiness-service.js";
 import { ReportProcessingService } from "./service/report-processing.js";
 import { ScanLifecycle } from "./service/scan-lifecycle.js";
 import { ScanService } from "./service/scan-service.js";
+import { ScanSubmissionBatcher } from "./service/scan-submission-batcher.js";
 import { ScanPipeline } from "./worker/scan-pipeline.js";
 import { runFixtureSelfTest } from "./worker/self-test.js";
 import { WorkerPool } from "./worker/worker-pool.js";
@@ -40,40 +41,98 @@ export async function main(): Promise<void> {
       const findings = new PrismaFindingStore(prisma);
       const unitOfWork = new PrismaUnitOfWork(prisma);
       const lifecycle = new ScanLifecycle(unitOfWork);
-      const service = new ScanService(jobs, findings, unitOfWork, logger, randomUUID);
-      const reports = new ReportProcessingService(new StreamJsonReportReader(), findings, logger);
+      const submissions = new ScanSubmissionBatcher(
+        unitOfWork,
+        randomUUID,
+        logger,
+        undefined,
+        config.apiMaxPendingSubmissions,
+      );
+      const service = new ScanService(
+        jobs,
+        findings,
+        unitOfWork,
+        logger,
+        randomUUID,
+        new OperationGate(config.apiConcurrency),
+        submissions,
+      );
+      const reports = new ReportProcessingService(
+        new StreamJsonReportReader(config.reportMaxVulnerabilityBytes),
+        findings,
+        logger,
+      );
       await runFixtureSelfTest(resolve(report), service, lifecycle, reports, findings, logger);
     });
     return;
   }
 
   const prisma = new PrismaClient();
-  const jobs = new PrismaJobStore(prisma);
-  const findings = new PrismaFindingStore(prisma);
-  const unitOfWork = new PrismaUnitOfWork(prisma);
-  const lifecycle = new ScanLifecycle(unitOfWork);
-  const service = new ScanService(
-    jobs,
-    findings,
-    unitOfWork,
-    logger,
-    randomUUID,
-    new OperationGate(config.apiConcurrency),
-  );
-  const reportReader = new StreamJsonReportReader();
-  const reports = new ReportProcessingService(reportReader, findings, logger);
-  const workspaces = new NodeWorkspaceManager();
-  const orphaned = await workspaces.sweepOrphaned();
-  logger.info("orphaned workspace sweep completed", { removed: orphaned });
-  const recovered = await lifecycle.recoverInterruptedJobs();
-  if (recovered > 0) {
-    logger.warn("marked interrupted scans as failed after restart", { recovered });
-  }
-
   let serverPool: TrivyServerPool | undefined;
   let workers: WorkerPool | undefined;
   let app: WebServer | undefined;
+
+  const cleanup = async (phase: "startup" | "shutdown"): Promise<boolean> => {
+    let successful = true;
+    const attempt = async (resource: string, action: () => void | Promise<void>): Promise<void> => {
+      try {
+        await action();
+      } catch (error) {
+        successful = false;
+        logger.error(`${phase} cleanup failed`, {
+          resource,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    };
+
+    if (workers) {
+      const currentWorkers = workers;
+      await attempt("workers", () => currentWorkers.stop());
+    }
+    if (app) {
+      const currentApp = app;
+      await attempt("web server", () => currentApp.close());
+    }
+    if (serverPool) {
+      const currentServerPool = serverPool;
+      await attempt("Trivy server pool", () => currentServerPool.stop());
+    }
+    await attempt("database", () => prisma.$disconnect());
+    return successful;
+  };
+
   try {
+    const jobs = new PrismaJobStore(prisma);
+    const findings = new PrismaFindingStore(prisma);
+    const unitOfWork = new PrismaUnitOfWork(prisma);
+    const lifecycle = new ScanLifecycle(unitOfWork);
+    const submissions = new ScanSubmissionBatcher(
+      unitOfWork,
+      randomUUID,
+      logger,
+      undefined,
+      config.apiMaxPendingSubmissions,
+    );
+    const service = new ScanService(
+      jobs,
+      findings,
+      unitOfWork,
+      logger,
+      randomUUID,
+      new OperationGate(config.apiConcurrency),
+      submissions,
+    );
+    const reportReader = new StreamJsonReportReader(config.reportMaxVulnerabilityBytes);
+    const reports = new ReportProcessingService(reportReader, findings, logger);
+    const workspaces = new NodeWorkspaceManager();
+    const orphaned = await workspaces.sweepOrphaned();
+    logger.info("orphaned workspace sweep completed", { removed: orphaned });
+    const recovered = await lifecycle.recoverInterruptedJobs();
+    if (recovered > 0) {
+      logger.warn("marked interrupted scans as failed after restart", { recovered });
+    }
+
     let scanner: Scanner;
     let availability: ScannerAvailability;
     if (config.trivyMode === "server") {
@@ -106,9 +165,11 @@ export async function main(): Promise<void> {
       shuttingDown = true;
       void (async () => {
         logger.info("graceful shutdown started", { signal });
-        await Promise.all([workers?.stop(), app?.close()]);
-        serverPool?.stop();
-        await prisma.$disconnect();
+        const successful = await cleanup("shutdown");
+        if (!successful) {
+          process.exitCode = 1;
+          return;
+        }
         logger.info("graceful shutdown completed");
       })().catch((error: unknown) => {
         logger.error("shutdown failed", { error: error instanceof Error ? error.message : String(error) });
@@ -118,10 +179,7 @@ export async function main(): Promise<void> {
     process.once("SIGTERM", () => shutdown("SIGTERM"));
     process.once("SIGINT", () => shutdown("SIGINT"));
   } catch (error) {
-    if (workers) await workers.stop();
-    serverPool?.stop();
-    if (app) await app.close();
-    await prisma.$disconnect();
+    await cleanup("startup");
     throw error;
   }
 }

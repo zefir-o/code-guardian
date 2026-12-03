@@ -27,7 +27,14 @@ export class ResourceSampleImporter {
     }
     const samples: BenchmarkResourceSampleInput[] = [];
     let imported = 0;
+    let pendingOffset = this.offset;
     let remainder = Buffer.alloc(0);
+    const persistBatch = async (): Promise<void> => {
+      await store.recordResourceSamples(runId, samples);
+      imported += samples.length;
+      samples.length = 0;
+      this.offset = pendingOffset;
+    };
     try {
       for await (const chunk of stream) {
         remainder = Buffer.concat([remainder, chunk as Buffer]);
@@ -35,22 +42,18 @@ export class ResourceSampleImporter {
         while (newline !== -1) {
           const line = remainder.subarray(0, newline);
           remainder = remainder.subarray(newline + 1);
-          this.offset += line.byteLength + 1;
-          if (line.byteLength > 0) {
-            samples.push(parseSample(line.toString("utf8")));
-            imported += 1;
-          }
+          pendingOffset += line.byteLength + 1;
+          if (line.byteLength > 0) samples.push(parseSample(line.toString("utf8")));
           newline = remainder.indexOf(10);
-          if (samples.length >= 100) {
-            await store.recordResourceSamples(runId, samples.splice(0, samples.length));
-          }
+          if (samples.length === 100) await persistBatch();
         }
       }
     } catch (error) {
       if (isMissingFile(error)) return this.missing(store, runId);
       throw error;
     }
-    if (samples.length > 0) await store.recordResourceSamples(runId, samples);
+    if (samples.length > 0) await persistBatch();
+    this.offset = pendingOffset;
     return { imported, accountingStatus: "available" };
   }
 

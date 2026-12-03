@@ -13,9 +13,10 @@ export async function executeReportCommand(command: IdCommand): Promise<ReportCo
   const store = new BenchmarkStore(command.databaseUrl);
   try {
     const report = await buildRunReport(store, command.runId);
+    const budgetFailure = report.aggregates?.budgets?.declared === true && !report.aggregates.budgets.passed;
     return {
       output: command.json ? JSON.stringify(redactSecrets(report), null, 2) : humanReport(report),
-      exitCode: report.state === "Completed" ? 0 : report.state === "Interrupted" ? 2 : 1,
+      exitCode: report.state === "Interrupted" ? 2 : report.state === "Completed" && report.aggregates !== null && !budgetFailure ? 0 : 1,
     };
   } finally {
     await store.close();
@@ -30,7 +31,7 @@ export async function executeCompareCommand(command: CompareCommand): Promise<Re
       buildRunReport(store, command.candidate),
     ]);
     const comparison = compareRunReports(baseline, candidate);
-    const budgets = evaluateBudgets(candidate.aggregates, command);
+    const budgets = evaluateBudgets(requireMetrics(candidate), command);
     const output = { ...comparison, budgets };
     return {
       output: command.json ? JSON.stringify(redactSecrets(output), null, 2) : humanComparison(output),
@@ -81,6 +82,14 @@ export async function buildRunReport(store: BenchmarkStore, runId: string): Prom
   };
 }
 
+export type StoredRunMetricsSnapshot = RunMetricsSnapshot & {
+  readonly budgets?: {
+    readonly declared: boolean;
+    readonly passed: boolean;
+    readonly violations: string[];
+  };
+};
+
 export interface RunReport {
   readonly id: string;
   readonly state: string;
@@ -94,7 +103,7 @@ export interface RunReport {
   readonly identity: { readonly code: string; readonly image: string; readonly runtime: string };
   readonly config: Record<string, unknown>;
   readonly environment: Record<string, unknown>;
-  readonly aggregates: RunMetricsSnapshot;
+  readonly aggregates: StoredRunMetricsSnapshot | null;
   readonly outcomeCounts: Array<{ readonly expectation: string; readonly correct: boolean; readonly count: number }>;
   readonly categoryCounts: Record<string, number>;
   readonly cycleCount: number;
@@ -103,26 +112,28 @@ export interface RunReport {
 }
 
 export function compareRunReports(baseline: RunReport, candidate: RunReport) {
-  const baselineFailureRate = failureRate(baseline.aggregates);
-  const candidateFailureRate = failureRate(candidate.aggregates);
+  const baselineMetrics = requireMetrics(baseline);
+  const candidateMetrics = requireMetrics(candidate);
+  const baselineFailureRate = failureRate(baselineMetrics);
+  const candidateFailureRate = failureRate(candidateMetrics);
   const sameScope = baseline.environment.measurementScope === candidate.environment.measurementScope
     && baseline.environment.containerId === candidate.environment.containerId;
   return {
     baseline: baseline.id,
     candidate: candidate.id,
     correctness: {
-      baselineCorrect: baseline.aggregates.correct,
-      candidateCorrect: candidate.aggregates.correct,
-      correctDelta: candidate.aggregates.correct - baseline.aggregates.correct,
-      unexpectedFailuresDelta: candidate.aggregates.unexpectedFailures - baseline.aggregates.unexpectedFailures,
+      baselineCorrect: baselineMetrics.correct,
+      candidateCorrect: candidateMetrics.correct,
+      correctDelta: candidateMetrics.correct - baselineMetrics.correct,
+      unexpectedFailuresDelta: candidateMetrics.unexpectedFailures - baselineMetrics.unexpectedFailures,
       categoryDifferences: categoryDifferences(baseline.categoryCounts, candidate.categoryCounts),
     },
-    throughput: difference("requests/second", baseline.aggregates.throughputPerSecond, candidate.aggregates.throughputPerSecond),
+    throughput: difference("requests/second", baselineMetrics.throughputPerSecond, candidateMetrics.throughputPerSecond),
     latencyMs: {
-      p50: difference("ms", baseline.aggregates.latency.p50Ms, candidate.aggregates.latency.p50Ms),
-      p95: difference("ms", baseline.aggregates.latency.p95Ms, candidate.aggregates.latency.p95Ms),
-      p99: difference("ms", baseline.aggregates.latency.p99Ms, candidate.aggregates.latency.p99Ms),
-      method: candidate.aggregates.latency.method,
+      p50: difference("ms", baselineMetrics.latency.p50Ms, candidateMetrics.latency.p50Ms),
+      p95: difference("ms", baselineMetrics.latency.p95Ms, candidateMetrics.latency.p95Ms),
+      p99: difference("ms", baselineMetrics.latency.p99Ms, candidateMetrics.latency.p99Ms),
+      method: candidateMetrics.latency.method,
       exact: false,
     },
     memoryBytes: {
@@ -158,19 +169,21 @@ function humanReport(report: RunReport): string {
     `Benchmark ${report.id}: ${report.state} (${report.profile})`,
     `Identity: code=${report.identity.code} image=${report.identity.image} runtime=${report.identity.runtime}`,
     `Target: ${report.target}; seed=${report.seed}; corpus=${report.corpusVersion}; cycles=${report.cycleCount}`,
-    `Cases: requested=${metrics.requested} executed=${metrics.executed} skipped=${metrics.skipped} correct=${metrics.correct}`,
-    `Failures: unexpected=${metrics.unexpectedFailures} expected=${metrics.expectedFailures}; jobsCreated=${metrics.jobsCreated}`,
-    `HTTP: ${JSON.stringify(metrics.httpStatus)}`,
-    `Error codes: ${JSON.stringify(metrics.errorCodes)}`,
-    `Failure classes: ${JSON.stringify(metrics.failureClasses)}`,
-    `Skip reasons: ${JSON.stringify(metrics.skipReasons)}`,
-    `Duration: ${metrics.durationMs}ms; throughput=${metrics.throughputPerSecond.toFixed(3)} requests/second`,
-    `Latency (${metrics.latency.method}): count=${metrics.latency.count} min=${nullable(metrics.latency.minMs)}ms mean=${nullable(metrics.latency.meanMs)}ms max=${nullable(metrics.latency.maxMs)}ms p50=${nullable(metrics.latency.p50Ms)}ms p95=${nullable(metrics.latency.p95Ms)}ms p99=${nullable(metrics.latency.p99Ms)}ms`,
+    ...(metrics === null ? ["Metrics: unavailable; the run has not produced a complete aggregate summary"] : [
+      `Cases: requested=${metrics.requested} executed=${metrics.executed} skipped=${metrics.skipped} correct=${metrics.correct}`,
+      `Failures: unexpected=${metrics.unexpectedFailures} expected=${metrics.expectedFailures}; jobsCreated=${metrics.jobsCreated}`,
+      `HTTP: ${JSON.stringify(metrics.httpStatus)}`,
+      `Error codes: ${JSON.stringify(metrics.errorCodes)}`,
+      `Failure classes: ${JSON.stringify(metrics.failureClasses)}`,
+      `Skip reasons: ${JSON.stringify(metrics.skipReasons)}`,
+      `Duration: ${metrics.durationMs}ms; throughput=${metrics.throughputPerSecond.toFixed(3)} requests/second`,
+      `Latency (${metrics.latency.method}): count=${metrics.latency.count} min=${nullable(metrics.latency.minMs)}ms mean=${nullable(metrics.latency.meanMs)}ms max=${nullable(metrics.latency.maxMs)}ms p50=${nullable(metrics.latency.p50Ms)}ms p95=${nullable(metrics.latency.p95Ms)}ms p99=${nullable(metrics.latency.p99Ms)}ms`,
+    ]),
     `Outcome counts: ${JSON.stringify(report.outcomeCounts)}`,
     `Categories: ${JSON.stringify(report.categoryCounts)}`,
     `Memory: ${report.memory.verdict}; sampledCurrentMax=${nullable(report.memory.sampledMaxima.cgroupCurrentBytes)} bytes; kernelPeak=${nullable(report.memory.kernelPeakBytes)} bytes; effectiveLimit=${nullable(report.memory.effectiveLimitBytes)} bytes; headroom=${nullable(report.memory.headroomBytes)} bytes`,
     ...report.memory.caveats.map((caveat) => `Memory caveat: ${caveat}`),
-    `Database: ${metrics.databaseBytes} bytes`,
+    `Database: ${metrics === null ? "unavailable" : `${metrics.databaseBytes} bytes`}`,
     `Terminal error: ${report.terminalError ?? "none"}`,
   ];
   return redactSecrets(lines.join("\n")) as string;
@@ -190,9 +203,52 @@ function humanComparison(comparison: ReturnType<typeof compareRunReports> & { bu
   ].join("\n");
 }
 
-function metricsValue(json: string): RunMetricsSnapshot {
+function metricsValue(json: string): StoredRunMetricsSnapshot | null {
   const value = objectValue(json);
-  return value as unknown as RunMetricsSnapshot;
+  return isMetricsSnapshot(value) ? value : null;
+}
+
+function isMetricsSnapshot(value: Record<string, unknown>): value is Record<string, unknown> & StoredRunMetricsSnapshot {
+  const numberKeys = [
+    "requested", "executed", "skipped", "correct", "unexpectedFailures", "expectedFailures", "jobsCreated",
+    "durationMs", "throughputPerSecond", "databaseBytes",
+  ];
+  if (!numberKeys.every((key) => finiteNumber(value[key]))) return false;
+  if (!["httpStatus", "errorCodes", "failureClasses", "skipReasons"].every((key) => numericRecord(value[key]))) return false;
+  const latency = value.latency;
+  if (!recordValue(latency)
+    || latency.method !== "fixed-log2-upper-bound-approximate"
+    || latency.exact !== false
+    || !["count", "sumMs"].every((key) => finiteNumber(latency[key]))
+    || !["minMs", "maxMs", "meanMs", "p50Ms", "p95Ms", "p99Ms"].every((key) => latency[key] === null || finiteNumber(latency[key]))
+    || !Array.isArray(latency.buckets)
+    || !latency.buckets.every((bucket) => typeof bucket === "string")
+    || !Array.isArray(latency.bucketUpperBoundsMs)
+    || !latency.bucketUpperBoundsMs.every(finiteNumber)) return false;
+  if (value.budgets === undefined) return true;
+  const budgets = value.budgets;
+  return recordValue(budgets)
+    && typeof budgets.declared === "boolean"
+    && typeof budgets.passed === "boolean"
+    && Array.isArray(budgets.violations)
+    && budgets.violations.every((violation) => typeof violation === "string");
+}
+
+function requireMetrics(report: RunReport): StoredRunMetricsSnapshot {
+  if (report.aggregates === null) throw new Error(`Benchmark run '${report.id}' has no complete aggregate summary`);
+  return report.aggregates;
+}
+
+function recordValue(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function finiteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function numericRecord(value: unknown): value is Record<string, number> {
+  return recordValue(value) && Object.values(value).every(finiteNumber);
 }
 
 function objectValue(json: string): Record<string, unknown> {

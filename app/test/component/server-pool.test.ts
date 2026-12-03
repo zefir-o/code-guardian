@@ -82,6 +82,38 @@ test("handles network, HTTP, malformed body, and missing database readiness fail
   assert.equal(logger.warnings.length, scenarios.length);
 });
 
+test("redacts userinfo from health and version failure logs without changing requests", async (t) => {
+  const scenarios = [
+    {
+      stage: "health",
+      handler: (url: string) => { throw new Error(`request failed for ${url}`); },
+    },
+    {
+      stage: "version",
+      handler: (url: string) => {
+        if (url.endsWith("/healthz")) return new Response(null, { status: 200 });
+        throw new Error(`request failed for ${url}`);
+      },
+    },
+  ];
+
+  for (const scenario of scenarios) {
+    const logger = new RecordingLogger();
+    const serverUrl = `http://${scenario.stage}-user:${scenario.stage}-password@one:4954`;
+    const calls = mockFetch(t, scenario.handler);
+    const pool = createPool(t, [serverUrl], logger);
+    await pool.start();
+    pool.stop();
+
+    assert.equal(calls[0], `${serverUrl}/healthz`);
+    const warning = logger.warnings[0];
+    assert.ok(warning);
+    assert.equal(warning.fields?.server, "http://one:4954/");
+    assert.match(String(warning.fields?.error), /http:\/\/one:4954\/(?:healthz|version)/);
+    assert.doesNotMatch(JSON.stringify(warning), /user|password/);
+  }
+});
+
 test("logs database drift across healthy servers", async (t) => {
   const logger = new RecordingLogger();
   mockFetch(t, (url) => {
@@ -96,6 +128,26 @@ test("logs database drift across healthy servers", async (t) => {
     "2026-01-01": ["http://one:4954"],
     "2026-01-02": ["http://two:4954"],
   });
+});
+
+test("redacts userinfo from database drift logs", async (t) => {
+  const logger = new RecordingLogger();
+  mockFetch(t, (url) => {
+    if (url.endsWith("/healthz")) return new Response(null, { status: 200 });
+    return healthyVersion(url.includes("one-user") ? "2026-01-01" : "2026-01-02");
+  });
+  const pool = createPool(t, [
+    "http://one-user:one-password@one:4954",
+    "http://two-user:two-password@two:4954",
+  ], logger);
+  await pool.start();
+  const drift = logger.warnings.find((entry) => entry.message.includes("UpdatedAt drift"));
+  assert.ok(drift);
+  assert.deepEqual(drift.fields?.databaseVersions, {
+    "2026-01-01": ["http://one:4954/"],
+    "2026-01-02": ["http://two:4954/"],
+  });
+  assert.doesNotMatch(JSON.stringify(drift), /user|password/);
 });
 
 test("uses least load, round-robin ties, normalized URLs, and idempotent leases", async (t) => {

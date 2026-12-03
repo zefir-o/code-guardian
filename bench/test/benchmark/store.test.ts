@@ -81,6 +81,19 @@ test("benchmark resource samples deduplicate and database contains no job tables
   assert.equal(tables.some((table) => table.name === "vulnerabilities"), false);
 });
 
+test("real-scan accounting counts interrupted accepted jobs but not submissions without scan IDs", async (t) => {
+  const store = await temporaryBenchmarkStore(t);
+  await store.createRun("real-scan-accounting", benchmarkConfig(), benchmarkEnvironment);
+  await store.appendCases("real-scan-accounting", [
+    caseResult(0, { expectation: "accepted-finished", httpStatus: 202, scanId: "accepted-interrupted", correct: false, skipReason: "interrupted-in-flight" }),
+    caseResult(1, { expectation: "accepted-finished", httpStatus: 202, correct: false, skipReason: "interrupted-in-flight" }),
+    caseResult(2, { expectation: "accepted-clone-failed", httpStatus: 202, scanId: "accepted-terminal", correct: true }),
+    caseResult(3, { httpStatus: 400, scanId: "not-a-real-scan" }),
+  ], { nextOrdinal: 4 });
+
+  assert.equal(await store.countConsumedRealScans("real-scan-accounting"), 2);
+});
+
 test("benchmark store rejects a duplicate run identity", async (t) => {
   const store = await temporaryBenchmarkStore(t);
   await store.createRun("same-id", benchmarkConfig(), benchmarkEnvironment);

@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { Readable } from "node:stream";
-import { InvalidRepositoryUrlError } from "../service/errors.js";
+import { InvalidRepositoryUrlError, ScanSubmissionOverloadError } from "../service/errors.js";
 import type { FinishedScanPageResult, FinishedScanResult, ScanService } from "../service/scan-service.js";
 
 interface SubmitBody {
@@ -63,6 +63,9 @@ export function registerScanController(app: FastifyInstance, service: ScanServic
       } catch (error) {
         if (error instanceof InvalidRepositoryUrlError) {
           return reply.code(400).send({ error: error.message });
+        }
+        if (error instanceof ScanSubmissionOverloadError) {
+          return reply.code(503).header("Retry-After", "1").send({ error: error.message });
         }
         throw error;
       }

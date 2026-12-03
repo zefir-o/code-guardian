@@ -27,7 +27,7 @@ describe("scan API", () => {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ repositoryUrl: "https://github.com/owner/repository" }),
-      signal: controller.signal,
+      signal: expect.any(AbortSignal),
     });
   });
 
@@ -37,7 +37,7 @@ describe("scan API", () => {
     const controller = new AbortController();
 
     await expect(getScan("scan/ one", controller.signal)).resolves.toEqual(responseBody);
-    expect(fetchMock).toHaveBeenCalledWith("/api/scan/scan%2F%20one", { signal: controller.signal });
+    expect(fetchMock).toHaveBeenCalledWith("/api/scan/scan%2F%20one", { signal: expect.any(AbortSignal) });
   });
 
   it("adds limit and cursor parameters and parses a finished finding page", async () => {
@@ -58,7 +58,7 @@ describe("scan API", () => {
     const controller = new AbortController();
 
     await expect(getScan("scan-1", controller.signal, { limit: 200, cursor: "40" })).resolves.toEqual(responseBody);
-    expect(fetchMock).toHaveBeenCalledWith("/api/scan/scan-1?limit=200&cursor=40", { signal: controller.signal });
+    expect(fetchMock).toHaveBeenCalledWith("/api/scan/scan-1?limit=200&cursor=40", { signal: expect.any(AbortSignal) });
   });
 
   it("surfaces an API error message and HTTP status", async () => {
@@ -116,5 +116,44 @@ describe("scan API", () => {
     const controller = new AbortController();
 
     await expect(getScan("scan-1", controller.signal)).rejects.toMatchObject({ name: "ResponseValidationError" });
+  });
+
+  it("times out stalled requests without aborting the caller and cleans up timers", async () => {
+    vi.useFakeTimers();
+    let requestSignal: AbortSignal | null | undefined;
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockImplementation((_input, init) => {
+      requestSignal = init?.signal;
+      return new Promise<Response>((_resolve, reject) => {
+        const abort = () => reject(requestSignal?.reason);
+        if (requestSignal?.aborted) abort();
+        else requestSignal?.addEventListener("abort", abort, { once: true });
+      });
+    }));
+    const controller = new AbortController();
+    const pending = submitScan("https://github.com/owner/repository", controller.signal);
+    const rejection = expect(pending).rejects.toMatchObject({ name: "RequestTimeoutError" });
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    await rejection;
+    expect(requestSignal?.aborted).toBe(true);
+    expect(controller.signal.aborted).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("preserves explicit caller cancellation and removes the request deadline", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockImplementation((_input, init) => new Promise<Response>((_resolve, reject) => {
+      const signal = init?.signal;
+      const abort = () => reject(signal?.reason);
+      if (signal?.aborted) abort();
+      else signal?.addEventListener("abort", abort, { once: true });
+    })));
+    const controller = new AbortController();
+    const pending = getScan("scan-1", controller.signal, { limit: 200, cursor: "40" });
+    const rejection = expect(pending).rejects.toMatchObject({ name: "AbortError" });
+
+    controller.abort();
+    await rejection;
+    expect(vi.getTimerCount()).toBe(0);
   });
 });

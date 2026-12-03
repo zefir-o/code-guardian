@@ -1,6 +1,8 @@
 import { isRecord, parseScanResponse, parseSubmission, ResponseValidationError } from "./parse";
 import type { ScanPage, ScanResponse, ScanSubmission } from "./types";
 
+const REQUEST_TIMEOUT_MS = 10_000;
+
 export class HttpError extends Error {
   readonly name = "HttpError";
 
@@ -9,8 +11,19 @@ export class HttpError extends Error {
   }
 }
 
-async function responseError(response: Response): Promise<string> {
-  const body: unknown = await response.json().catch(() => undefined);
+class RequestTimeoutError extends Error {
+  readonly name = "RequestTimeoutError";
+
+  constructor() {
+    super(`The request timed out after ${REQUEST_TIMEOUT_MS / 1000} seconds.`);
+  }
+}
+
+async function responseError(response: Response, signal: AbortSignal): Promise<string> {
+  const body: unknown = await response.json().catch(() => {
+    if (signal.aborted) throw signal.reason;
+    return undefined;
+  });
   if (isRecord(body)) {
     const message = body.error;
     if (typeof message === "string" && message.length > 0) return message;
@@ -23,12 +36,26 @@ async function request<T>(
   init: RequestInit | undefined,
   parse: (body: unknown) => T,
 ): Promise<T> {
-  const response = await fetch(input, init);
-  if (!response.ok) throw new HttpError(await responseError(response), response.status);
-  const body: unknown = await response
-    .json()
-    .catch(() => { throw new ResponseValidationError("The server returned invalid JSON."); });
-  return parse(body);
+  const callerSignal = init?.signal;
+  const controller = new AbortController();
+  const onAbort = () => controller.abort(callerSignal?.reason);
+  if (callerSignal?.aborted) onAbort();
+  else callerSignal?.addEventListener("abort", onAbort, { once: true });
+  const timer = window.setTimeout(() => controller.abort(new RequestTimeoutError()), REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetch(input, { ...init, signal: controller.signal });
+    if (!response.ok) throw new HttpError(await responseError(response, controller.signal), response.status);
+    const body: unknown = await response
+      .json()
+      .catch(() => {
+        if (controller.signal.aborted) throw controller.signal.reason;
+        throw new ResponseValidationError("The server returned invalid JSON.");
+      });
+    return parse(body);
+  } finally {
+    window.clearTimeout(timer);
+    callerSignal?.removeEventListener("abort", onAbort);
+  }
 }
 
 export function submitScan(repositoryUrl: string, signal: AbortSignal): Promise<ScanSubmission> {

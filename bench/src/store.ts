@@ -218,7 +218,7 @@ export class BenchmarkStore {
       where: {
         runId,
         expectation: { in: ["accepted-finished", "accepted-clone-failed"] },
-        skipReason: null,
+        scanId: { not: null },
       },
     });
   }
@@ -274,7 +274,7 @@ export class BenchmarkStore {
       configuredLimitBytes: bigintString(aggregate._max.configuredLimit),
       effectiveLimitBytes,
       headroomBytes: kernelPeakBytes !== null && effectiveLimitBytes !== null ? (BigInt(effectiveLimitBytes) - BigInt(kernelPeakBytes)).toString() : null,
-      verdict: inconclusive ? "inconclusive" : limitExceeded ? "limit-exceeded" : "available",
+      verdict: limitExceeded ? "limit-exceeded" : inconclusive ? "inconclusive" : "available",
       caveats: [
         "Sampled process/current maxima are not kernel lifetime peaks.",
         "Only cgroup memory.peak or v1 memory.max_usage_in_bytes supplies kernel peak evidence.",

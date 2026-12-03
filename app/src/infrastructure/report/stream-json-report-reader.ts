@@ -4,6 +4,7 @@ import { parser } from "stream-json";
 import { pick } from "stream-json/filters/pick.js";
 import { streamValues } from "stream-json/streamers/stream-values.js";
 import type { ReportReader } from "../../service/ports/report-reader.js";
+import { VulnerabilityByteLimiter } from "./vulnerability-byte-limiter.js";
 
 interface StreamValue {
   value: unknown;
@@ -12,10 +13,16 @@ interface StreamValue {
 const VULNERABILITY_PATH = /^Results\.\d+\.Vulnerabilities\.\d+$/;
 
 export class StreamJsonReportReader implements ReportReader {
+  constructor(
+    private readonly maxVulnerabilityBytes = 1024 ** 2,
+    private readonly readChunkBytes = 64 * 1024,
+  ) {}
+
   async *readVulnerabilities(reportPath: string): AsyncGenerator<unknown> {
     const values = streamValues.asStream();
     const processing = pipeline(
-      createReadStream(reportPath),
+      createReadStream(reportPath, { highWaterMark: this.readChunkBytes }),
+      new VulnerabilityByteLimiter(this.maxVulnerabilityBytes),
       parser.asStream(),
       pick.asStream({ filter: VULNERABILITY_PATH }),
       values,
