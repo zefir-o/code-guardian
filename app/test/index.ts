@@ -1,8 +1,10 @@
 import "./unit/smoke.test.js";
 import "./unit/domain.test.js";
 import "./unit/config.test.js";
+import "./unit/operation-gate.test.js";
 import "./unit/report-processing.test.js";
 import "./unit/scan-service.test.js";
+import "./unit/scan-submission-batcher.test.js";
 import "./unit/scan-lifecycle.test.js";
 import "./unit/run-command.test.js";
 import "./unit/git-repository-cloner.test.js";

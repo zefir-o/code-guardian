@@ -146,6 +146,13 @@ them; they are no longer accepted implementation behavior.
 - Total-memory acceptance includes the application, Git, Trivy, database, and
   helpers. A V8 heap flag alone is not pod-memory evidence; raising the worker
   count requires a new measured concurrent workload.
+- HTTP admission accepts at most 1,024 sockets and uses a 10,000-entry listen
+  backlog. `API_CONCURRENCY` bounds metadata/finding reads (default 16), while
+  `ScanSubmissionBatcher` serializes durable submissions in transactions of at
+  most 100 jobs and matching audit events. The constrained runtime uses a 96
+  MiB V8 old-space cap and an exact 256,000,000-byte cgroup/no-swap limit.
+  The external-client acceptance burst retries connection-limit resets and
+  verifies 10,000 correct GETs, 10,000 unique POSTs, and exact persisted counts.
 
 ## Scanner
 
@@ -197,19 +204,21 @@ them; they are no longer accepted implementation behavior.
   Code, and server-mode NodeGoat reached `Finished` but exceeded the strict
   199,999,488-byte effective peak limit by 24,576, 937,984, and 110,592 bytes
   respectively. Maximum observed Trivy `VmHWM` was 77,045,760, 71,585,792, and
-  116,551,680 bytes. The README retains the full evidence and does not claim
+  116,551,680 bytes. Those were failures under the previous 200,000,000-byte
+  setting. The final 256,000,000-byte acceptance run passed two local and two
+  server-mode NodeGoat scans with respective peaks of 127,037,440 and
+  127,516,672 bytes. The README retains the full evidence and does not claim
   arbitrary large-repository compliance or present server mode as a memory-
   compliance workaround. Use representative measurements, appropriately sized
   isolated scan workers, and a larger pod budget where required.
 
 ## Pipeline, memory, cleanup
 
-- `StreamJsonReportReader` uses `stream-json` with `streamArray` over
-  `Results[].Vulnerabilities[]`, yielding one object at a time with
-  backpressure. A token stack selects that exact path, and a one-entry
-  acknowledgement queue pauses tokens until the consumer advances. Inline
-  reader documentation preserves these non-obvious invariants and early-exit
-  cleanup. Never `fs.readFile`/`JSON.parse` on results (pass/fail).
+- `StreamJsonReportReader` composes `stream-json`'s parser, `pick` with the
+  exact `Results.<index>.Vulnerabilities.<index>` path filter, and
+  `streamValues`. It yields one vulnerability at a time with pipeline
+  backpressure and destroys the pipeline on errors or early consumer exit.
+  Never `fs.readFile`/`JSON.parse` on results (pass/fail).
 - `ReportProcessingService` applies domain CRITICAL filtering and writes
   bounded 500-item batches. Malformed CRITICAL records are skipped and counted
   as `skippedMalformedCritical` in the completion log; malformed JSON and
@@ -274,6 +283,11 @@ them; they are no longer accepted implementation behavior.
   domain/service/policy orchestration, streaming-parser I/O, Fastify injection,
   and migration-built disposable SQLite components. No routine test uses the
   development database, real Git/Trivy, or a listening network port.
+- **HTTP burst acceptance:** `verify-wsl.sh http-load` (also included in `all`)
+  runs the app at the exact 256,000,000-byte limit and drives simultaneous 10K
+  GET and POST bursts from a separate unconstrained container. It checks all
+  responses, unique IDs, exact job/audit counts, health, OOM state, and cgroup
+  headroom without including the load generator in the app's memory accounting.
 - **Routine memory regression:** a streamed 10,001-finding report with ignored
   payload fields runs through the production reader and processor in a child
   with a 64 MiB old-space cap. The parent requires exactly 2,501 CRITICAL

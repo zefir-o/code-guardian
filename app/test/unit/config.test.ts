@@ -7,6 +7,7 @@ test("loads defaults without optional tokens", () => {
   assert.deepEqual(loadConfig({}), {
     port: 3000,
     scanWorkers: 2,
+    apiConcurrency: 16,
     cloneTimeoutMs: 300_000,
     cloneMaxBytes: 1024 ** 3,
     trivyMode: "local",
@@ -20,6 +21,7 @@ test("loads explicit values and deduplicates server URLs", () => {
   assert.deepEqual(loadConfig({
     PORT: "8080",
     SCAN_WORKERS: "4",
+    API_CONCURRENCY: "8",
     CLONE_TIMEOUT_MS: "600000",
     CLONE_MAX_BYTES: "2097152",
     TRIVY_MODE: "server",
@@ -30,6 +32,7 @@ test("loads explicit values and deduplicates server URLs", () => {
   }), {
     port: 8080,
     scanWorkers: 4,
+    apiConcurrency: 8,
     cloneTimeoutMs: 600_000,
     cloneMaxBytes: 2 * 1024 ** 2,
     trivyMode: "server",
@@ -50,6 +53,7 @@ test("rejects invalid integer ranges and shapes", () => {
   for (const [name, values] of Object.entries({
     PORT: ["x", "1.5", "0", "65536", "-1"],
     SCAN_WORKERS: ["x", "1.5", "0", "65", "-1"],
+    API_CONCURRENCY: ["x", "1.5", "0", "1025", "-1"],
     CLONE_TIMEOUT_MS: ["x", "1.5", "999", "86400001", "-1"],
     CLONE_MAX_BYTES: ["x", "1.5", "1048575", "1099511627777", "-1"],
   })) {

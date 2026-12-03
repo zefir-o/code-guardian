@@ -1,9 +1,13 @@
 import helmet from "@fastify/helmet";
 import Fastify, { type FastifyBaseLogger, type FastifyInstance } from "fastify";
+import { createServer } from "node:http";
 import type { WebServer } from "../service/ports/web-server.js";
 import type { ReadinessService } from "../service/readiness-service.js";
 import type { ScanService } from "../service/scan-service.js";
 import { registerScanController } from "./scan-controller.js";
+
+export const HTTP_MAX_CONNECTIONS = 1024;
+const HTTP_LISTEN_BACKLOG = 10_000;
 
 interface HttpServerOptions {
   service: ScanService;
@@ -15,6 +19,11 @@ interface HttpServerOptions {
 export async function buildHttpServer(options: HttpServerOptions): Promise<FastifyInstance> {
   const app = Fastify({
     loggerInstance: options.logger,
+    serverFactory: (handler) => {
+      const server = createServer(handler);
+      server.maxConnections = HTTP_MAX_CONNECTIONS;
+      return server;
+    },
     ajv: { customOptions: { coerceTypes: false, removeAdditional: false } },
   });
   await app.register(helmet);
@@ -42,7 +51,7 @@ export class FastifyWebServer implements WebServer {
 
   async listen(port: number): Promise<void> {
     this.app = await buildHttpServer(this.options);
-    await this.app.listen({ host: "0.0.0.0", port });
+    await this.app.listen({ host: "0.0.0.0", port, backlog: HTTP_LISTEN_BACKLOG });
   }
 
   async close(): Promise<void> {

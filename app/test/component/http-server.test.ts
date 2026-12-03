@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import pino from "pino";
 
-import { buildHttpServer } from "../../src/controller/http-server.js";
+import { buildHttpServer, HTTP_MAX_CONNECTIONS } from "../../src/controller/http-server.js";
 import type { FastifyInstance } from "fastify";
 import { InvalidRepositoryUrlError } from "../../src/service/errors.js";
 import type { ReadinessService } from "../../src/service/readiness-service.js";
@@ -104,6 +104,7 @@ test("keeps health public and enforces bearer authentication everywhere else", a
 
 test("returns health and readiness probe payloads", async (t) => {
   const healthy = await httpServer(t);
+  assert.equal(healthy.server.maxConnections, HTTP_MAX_CONNECTIONS);
   assert.deepEqual((await healthy.inject({ method: "GET", url: "/health" })).json(), { status: "ok" });
   assert.deepEqual((await healthy.inject({ method: "GET", url: "/ready" })).json(), { status: "ready" });
 

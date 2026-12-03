@@ -1,0 +1,77 @@
+import type { IdGenerator } from "./ports/id-generator.js";
+import type { Logger } from "./ports/logger.js";
+import type { ScanUnitOfWork } from "./ports/unit-of-work.js";
+
+const SUBMISSION_BATCH_SIZE = 100;
+
+export interface ScanSubmission {
+  scanId: string;
+  status: "Queued";
+}
+
+interface PendingSubmission {
+  repositoryUrl: string;
+  resolve: (submission: ScanSubmission) => void;
+  reject: (error: unknown) => void;
+}
+
+export class ScanSubmissionBatcher {
+  private readonly pending: PendingSubmission[] = [];
+  private scheduled = false;
+  private writing: Promise<void> = Promise.resolve();
+
+  constructor(
+    private readonly unitOfWork: ScanUnitOfWork,
+    private readonly generateId: IdGenerator,
+    private readonly logger: Logger,
+    private readonly batchSize = SUBMISSION_BATCH_SIZE,
+  ) {
+    if (!Number.isInteger(batchSize) || batchSize < 1) throw new Error("submission batch size must be positive");
+  }
+
+  submit(repositoryUrl: string): Promise<ScanSubmission> {
+    return new Promise<ScanSubmission>((resolve, reject) => {
+      this.pending.push({ repositoryUrl, resolve, reject });
+      this.schedule();
+    });
+  }
+
+  private schedule(): void {
+    if (this.scheduled) return;
+    this.scheduled = true;
+    setImmediate(() => {
+      this.scheduled = false;
+      this.flush();
+    });
+  }
+
+  private flush(): void {
+    const batch = this.pending.splice(0, this.batchSize);
+    if (batch.length === 0) return;
+    this.writing = this.writing.then(() => this.write(batch));
+    if (this.pending.length > 0) this.schedule();
+  }
+
+  private async write(batch: readonly PendingSubmission[]): Promise<void> {
+    try {
+      const submissions = await this.unitOfWork.run(async ({ jobs, audit }) => {
+        const created: ScanSubmission[] = [];
+        for (const request of batch) {
+          const job = await jobs.createJob({ id: this.generateId(), repositoryUrl: request.repositoryUrl });
+          await audit.record({ scanId: job.id, status: "Queued" });
+          created.push({ scanId: job.id, status: "Queued" });
+        }
+        return created;
+      });
+      if (submissions.length !== batch.length) throw new Error("submission transaction returned an incomplete batch");
+      batch.forEach((request, index) => {
+        const submission = submissions[index];
+        if (!submission) return;
+        request.resolve(submission);
+        this.logger.info("scan queued", { scanId: submission.scanId, repositoryUrl: request.repositoryUrl });
+      });
+    } catch (error) {
+      for (const request of batch) request.reject(error);
+    }
+  }
+}

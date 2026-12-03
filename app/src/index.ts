@@ -18,6 +18,7 @@ import { ServerTrivyScanner } from "./infrastructure/scanner/server-trivy-scanne
 import type { Logger } from "./service/ports/logger.js";
 import type { Scanner, ScannerAvailability } from "./service/ports/scanner.js";
 import type { WebServer } from "./service/ports/web-server.js";
+import { OperationGate } from "./service/operation-gate.js";
 import { ReadinessService } from "./service/readiness-service.js";
 import { ReportProcessingService } from "./service/report-processing.js";
 import { ScanLifecycle } from "./service/scan-lifecycle.js";
@@ -51,7 +52,14 @@ export async function main(): Promise<void> {
   const findings = new PrismaFindingStore(prisma);
   const unitOfWork = new PrismaUnitOfWork(prisma);
   const lifecycle = new ScanLifecycle(unitOfWork);
-  const service = new ScanService(jobs, findings, unitOfWork, logger, randomUUID);
+  const service = new ScanService(
+    jobs,
+    findings,
+    unitOfWork,
+    logger,
+    randomUUID,
+    new OperationGate(config.apiConcurrency),
+  );
   const reportReader = new StreamJsonReportReader();
   const reports = new ReportProcessingService(reportReader, findings, logger);
   const workspaces = new NodeWorkspaceManager();

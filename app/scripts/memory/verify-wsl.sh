@@ -113,6 +113,9 @@ case "${1:-}" in
   fixture)
     run_workload fixture bash /app/scripts/memory/fixture-workload.sh
     ;;
+  http-load)
+    bash app/scripts/memory/http-load-workload.sh
+    ;;
   local)
     TRIVY_MODE=local run_workload local bash /app/scripts/memory/api-workload.sh local
     ;;
@@ -146,13 +149,14 @@ case "${1:-}" in
   all)
     "$0" missing-accounting
     "$0" negative-control
+    "$0" http-load
     "$0" fixture
     "$0" local
     "$0" server
     "$0" failures
     ;;
   *)
-    echo 'usage: app/scripts/memory/verify-wsl.sh build|missing-accounting|negative-control|limits|fixture|local|large-scan|server|clone-limit|failures|all' >&2
+    echo 'usage: app/scripts/memory/verify-wsl.sh build|missing-accounting|negative-control|limits|http-load|fixture|local|large-scan|server|clone-limit|failures|all' >&2
     exit 2
     ;;
 esac

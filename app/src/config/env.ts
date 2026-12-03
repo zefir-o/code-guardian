@@ -4,6 +4,7 @@ export interface AppConfig {
   port: number;
   apiToken?: string;
   scanWorkers: number;
+  apiConcurrency: number;
   cloneTimeoutMs: number;
   cloneMaxBytes: number;
   trivyMode: TrivyMode;
@@ -57,6 +58,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const errors: string[] = [];
   const port = parseInteger(env.PORT, "PORT", 3000, 1, 65535, errors);
   const scanWorkers = parseInteger(env.SCAN_WORKERS, "SCAN_WORKERS", 2, 1, 64, errors);
+  const apiConcurrency = parseInteger(env.API_CONCURRENCY, "API_CONCURRENCY", 16, 1, 1_024, errors);
   const cloneTimeoutMs = parseInteger(
     env.CLONE_TIMEOUT_MS,
     "CLONE_TIMEOUT_MS",
@@ -93,6 +95,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   return {
     port,
     scanWorkers,
+    apiConcurrency,
     cloneTimeoutMs,
     cloneMaxBytes,
     trivyMode: trivyMode as TrivyMode,
