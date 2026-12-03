@@ -18,7 +18,7 @@ import type {
   GraphQLResolveInfo,
   SelectionSetNode,
 } from "graphql";
-import { InvalidRepositoryUrlError } from "../service/errors.js";
+import { InvalidRepositoryUrlError, ScanSubmissionOverloadError } from "../service/errors.js";
 import type { ScanService } from "../service/scan-service.js";
 
 const DEFAULT_FINDING_LIMIT = 500;
@@ -283,7 +283,7 @@ export function registerGraphqlController(app: FastifyInstance, service: ScanSer
         },
       },
     },
-    async (request) => {
+    async (request, reply) => {
       try {
         if (sourceExceedsDepth(request.body.query)) return { errors: [documentDepthError()] };
         const document = parse(request.body.query);
@@ -308,6 +308,10 @@ export function registerGraphqlController(app: FastifyInstance, service: ScanSer
                 const submission = await service.submitScan(arguments_.repositoryUrl);
                 return { id: submission.scanId, status: submission.status };
               } catch (error) {
+                if (error instanceof ScanSubmissionOverloadError) {
+                  reply.code(503).header("Retry-After", "1");
+                  throw new GraphQLError(error.message, { extensions: { code: "SERVICE_UNAVAILABLE" } });
+                }
                 throw resolverError(app, error);
               }
             },

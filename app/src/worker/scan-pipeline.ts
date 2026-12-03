@@ -115,11 +115,12 @@ export class ScanPipeline {
     stage = "finalization";
     try {
       await this.lifecycle.transitionStatus(job.id, { status: "Finished" });
-      this.logger.info("scan finished", { scanId: job.id });
     } catch (error) {
       const failure = classifyFailure(error, stage, signal);
       this.logger.error("scan failed", { scanId: job.id, errorCode: failure.code, error: failure.message });
       await this.persistFailure(job.id, failure);
+      return;
     }
+    this.logger.info("scan finished", { scanId: job.id });
   }
 }

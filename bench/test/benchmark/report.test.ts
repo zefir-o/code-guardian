@@ -120,6 +120,31 @@ test("report commands preserve a stored declared-budget failure on later invocat
   }
 });
 
+test("interrupted runs preserve declared-budget failure exit status on later reports", async (t) => {
+  const store = await temporaryBenchmarkStore(t);
+  const controller = new AbortController();
+  const transport: BenchmarkTransport = {
+    submit: async () => {
+      controller.abort();
+      return { status: 400, body: { error: "invalid" } };
+    },
+    poll: async () => { throw new Error("unexpected poll"); },
+    health: async () => ({ status: 200, body: { status: "ok" } }),
+  };
+  const result = await runBenchmark(benchmarkConfig({
+    profile: "validation", cases: 2, realScans: 0, concurrency: 1, batchSize: 1, minThroughput: 1_000_000,
+  }), {
+    store, transport, signal: controller.signal, runId: "interrupted-budget-failure", fatalCondition: async () => null,
+  });
+  assert.equal(result.state, "Interrupted");
+  assert.equal(result.exitCode, 1);
+
+  for (const json of [true, false]) {
+    const report = await executeReportCommand({ operation: "report", runId: "interrupted-budget-failure", databaseUrl: store.databaseUrl, json });
+    assert.equal(report.exitCode, 1, "a declared budget failure must take precedence over interruption");
+  }
+});
+
 test("running and early-failed runs render human and JSON reports without fabricated metrics", async (t) => {
   const store = await temporaryBenchmarkStore(t);
   await store.createRun("still-running", benchmarkConfig(), benchmarkEnvironment);

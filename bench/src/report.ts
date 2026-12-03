@@ -16,7 +16,7 @@ export async function executeReportCommand(command: IdCommand): Promise<ReportCo
     const budgetFailure = report.aggregates?.budgets?.declared === true && !report.aggregates.budgets.passed;
     return {
       output: command.json ? JSON.stringify(redactSecrets(report), null, 2) : humanReport(report),
-      exitCode: report.state === "Interrupted" ? 2 : report.state === "Completed" && report.aggregates !== null && !budgetFailure ? 0 : 1,
+      exitCode: budgetFailure ? 1 : report.state === "Interrupted" ? 2 : report.state === "Completed" && report.aggregates !== null ? 0 : 1,
     };
   } finally {
     await store.close();

@@ -4,6 +4,7 @@ import test from "node:test";
 import { GitRepositoryCloner, CLONE_MAX_BYTES, CLONE_TIMEOUT_MS } from "../../src/infrastructure/git/git-repository-cloner.js";
 import { runCommand, type CommandRunner } from "../../src/infrastructure/process/run-command.js";
 import { LocalTrivyScanner, TRIVY_TIMEOUT_MS } from "../../src/infrastructure/scanner/local-trivy-scanner.js";
+import { VulnerabilityByteLimitError } from "../../src/infrastructure/report/vulnerability-byte-limiter.js";
 import { ScanFailureError } from "../../src/service/errors.js";
 import type { JobStatusUpdate } from "../../src/service/ports/job-store.js";
 import type { Logger, LogFields } from "../../src/service/ports/logger.js";
@@ -35,6 +36,7 @@ interface HarnessOverrides {
   transitionStatus?: ScanLifecycle["transitionStatus"];
   cloner?: RepositoryCloner;
   scanner?: Scanner;
+  logger?: Logger;
 }
 
 function pipelineHarness(overrides: HarnessOverrides = {}) {
@@ -79,7 +81,7 @@ function pipelineHarness(overrides: HarnessOverrides = {}) {
       return overrides.process ? overrides.process(scanId, reportPath) : 0;
     },
   } as unknown as ReportProcessingService;
-  const logger: Logger = {
+  const logger: Logger = overrides.logger ?? {
     ...silentLogger,
     error(message, fields) {
       errorLogs.push({ message, fields });
@@ -94,6 +96,20 @@ test("runs every stage in order, finalizes, and cleans up once", async () => {
   await harness.pipeline.run(job);
   assert.deepEqual(harness.events, ["prepare", "clone", "scan", "report", "cleanup", "transition:Finished"]);
   assert.equal(harness.cleanupCount(), 1);
+});
+
+test("does not persist Failed when logging throws after a successful Finished transition", async () => {
+  const logger: Logger = {
+    ...silentLogger,
+    info(message) {
+      if (message === "scan finished") throw new Error("logging unavailable");
+    },
+  };
+  const harness = pipelineHarness({ logger });
+
+  await assert.rejects(harness.pipeline.run(job), { message: "logging unavailable" });
+  assert.deepEqual(harness.events, ["prepare", "clone", "scan", "report", "cleanup", "transition:Finished"]);
+  assert.deepEqual(harness.transitions.map(({ update }) => update.status), ["Finished"]);
 });
 
 test("maps preparation, clone, scan, report, and finalization failures", async () => {
@@ -145,6 +161,23 @@ test("maps preparation, clone, scan, report, and finalization failures", async (
     assert.equal(failure.failure.code, scenario.code, scenario.stage);
     assert.equal(harness.cleanupCount(), scenario.cleanups, scenario.stage);
   }
+});
+
+test("marks an oversized vulnerability report Failed with the byte-limit error", async () => {
+  const harness = pipelineHarness({
+    async process() {
+      throw new VulnerabilityByteLimitError("Results.0.Vulnerabilities.0", 1_024);
+    },
+  });
+  await harness.pipeline.run(job);
+  const update = harness.transitions[0]?.update;
+  assert.ok(update?.status === "Failed");
+  assert.equal(update.failure.code, "REPORT_PROCESSING_FAILED");
+  assert.equal(
+    update.failure.message,
+    "vulnerability at Results.0.Vulnerabilities.0 exceeds the raw byte limit of 1024 bytes",
+  );
+  assert.equal(harness.cleanupCount(), 1);
 });
 
 test("classifies direct and wrapped ENOSPC errors as DISK_FULL", async () => {

@@ -12,11 +12,15 @@ async function collect(values: AsyncIterable<unknown>): Promise<unknown[]> {
   return result;
 }
 
-async function report(t: test.TestContext, value: unknown): Promise<string> {
+async function rawReport(t: test.TestContext, contents: string): Promise<string> {
   const directory = await temporaryDirectory(t, "code-guardian-reader-test-");
   const path = join(directory, "report.json");
-  await writeFile(path, JSON.stringify(value));
+  await writeFile(path, contents);
   return path;
+}
+
+async function report(t: test.TestContext, value: unknown): Promise<string> {
+  return rawReport(t, JSON.stringify(value));
 }
 
 test("reads vulnerabilities from every result in order", async (t) => {
@@ -55,6 +59,58 @@ test("emits a giant vulnerability and its successor intact and in order", async 
   assert.ok(giant.Description.endsWith(":END"));
   assert.equal(giant.Description, giantDescription);
   assert.deepEqual(values[1], following);
+});
+
+test("accepts the exact raw byte limit across one-byte chunks, escapes, and nested containers", async (t) => {
+  const vulnerability = {
+    VulnerabilityID: "boundary-☃",
+    Description: "quote: \", slash: \\, newline: \n, unicode: \u263a",
+    Nested: [{ text: "braces ] } and ,", values: [1, true, null] }],
+  };
+  const encodedBytes = Buffer.byteLength(JSON.stringify(vulnerability));
+  const path = await report(t, { Results: [{ Vulnerabilities: [vulnerability] }] });
+
+  assert.deepEqual(
+    await collect(new StreamJsonReportReader(encodedBytes, 1).readVulnerabilities(path)),
+    [vulnerability],
+  );
+  await assert.rejects(
+    collect(new StreamJsonReportReader(encodedBytes - 1, 1).readVulnerabilities(path)),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal(error.name, "VulnerabilityByteLimitError");
+      assert.match(error.message, /Results\.0\.Vulnerabilities\.0/);
+      assert.match(error.message, new RegExp(`raw byte limit of ${encodedBytes - 1} bytes`));
+      return true;
+    },
+  );
+});
+
+test("rejects an oversized single string without emitting it or later findings", async (t) => {
+  const first = { VulnerabilityID: "first" };
+  const oversized = { VulnerabilityID: "oversized", Description: "x".repeat(1024 ** 2 + 1) };
+  const following = { VulnerabilityID: "following" };
+  const path = await report(t, {
+    Results: [
+      { Vulnerabilities: [first] },
+      { Vulnerabilities: [oversized, following] },
+    ],
+  });
+  const received: unknown[] = [];
+
+  await assert.rejects(
+    (async () => {
+      for await (const value of new StreamJsonReportReader().readVulnerabilities(path)) received.push(value);
+    })(),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal(error.name, "VulnerabilityByteLimitError");
+      assert.match(error.message, /Results\.1\.Vulnerabilities\.0/);
+      assert.match(error.message, /raw byte limit of 1048576 bytes/);
+      return true;
+    },
+  );
+  assert.deepEqual(received, [first]);
 });
 
 test("ignores empty, missing, nested, and unrelated arrays", async (t) => {

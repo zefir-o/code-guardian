@@ -6,7 +6,7 @@ import pino from "pino";
 import { buildHttpServer } from "../../src/controller/http-server.js";
 import { validateGithubRepositoryUrl } from "../../src/domain/repository-url.js";
 import type { ScanJob } from "../../src/domain/scan.js";
-import { InvalidRepositoryUrlError } from "../../src/service/errors.js";
+import { InvalidRepositoryUrlError, ScanSubmissionOverloadError } from "../../src/service/errors.js";
 import type { FindingStore } from "../../src/service/ports/finding-store.js";
 import type { JobStore } from "../../src/service/ports/job-store.js";
 import type { ScanUnitOfWork } from "../../src/service/ports/unit-of-work.js";
@@ -284,6 +284,23 @@ test("GraphQL submitScan maps immediate Queued submissions and applies shared re
     assert.equal(result.errors[0].extensions.code, "BAD_USER_INPUT", rejected.body);
   }
   assert.equal(validationCalls, rejectedUrls.length - 1);
+});
+
+test("GraphQL submitScan returns 503, Retry-After, and SERVICE_UNAVAILABLE when overloaded", async (t) => {
+  const app = await graphqlServer(t, {
+    async submitScan() { throw new ScanSubmissionOverloadError(); },
+  });
+  const response = await graphqlRequest(
+    app,
+    "mutation { submitScan(repositoryUrl: \"https://github.com/OWASP/NodeGoat\") { id status } }",
+  );
+  assert.equal(response.statusCode, 503, response.body);
+  assert.equal(response.headers["retry-after"], "1");
+  const result = response.json();
+  assert.equal(result.data, null);
+  assert.equal(result.errors.length, 1);
+  assert.equal(result.errors[0].message, "scan submission backlog is full");
+  assert.equal(result.errors[0].extensions.code, "SERVICE_UNAVAILABLE");
 });
 
 test("GraphQL submitScan logs and sanitizes unexpected service failures", async (t) => {

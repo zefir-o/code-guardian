@@ -213,6 +213,8 @@ A valid submission returns HTTP 202 immediately:
 {"scanId":"<uuid>","status":"Queued"}
 ```
 
+The submission backlog holds at most `API_MAX_PENDING_SUBMISSIONS` requests, including both requests waiting for a batch and batches currently persisting. Excess requests are not queued and return HTTP 503 with `Retry-After: 1` and `{"error":"scan submission backlog is full"}`. Capacity is released after each accepted submission succeeds or fails, even if its client disconnects while persistence is in progress.
+
 Poll the result:
 
 ```sh
@@ -294,7 +296,7 @@ For the next page, set the `cursor` variable to the returned `nextCursor`. Graph
 
 Each GraphQL operation may contain at most 10 root fields and one `submitScan` mutation. Finding-page selections across all `scan` fields and nested `criticalVulnerabilities` aliases share a budget of 500 findings per operation. Documents may not exceed nesting depth 50, including fragment references. Requests exceeding these limits are rejected before execution.
 
-Malformed documents, unknown fields, and invalid variables return standard GraphQL `errors` without executing the operation. Resolver errors use `extensions.code`: `BAD_USER_INPUT` for repository, ID, pagination, or operation-cost input, `NOT_FOUND` when `data.scan` is null for an unknown ID, and `INTERNAL_SERVER_ERROR` for sanitized unexpected failures. When `API_TOKEN` is configured, add `Authorization: Bearer <API_TOKEN>` to GraphQL requests just as for REST and readiness requests.
+Malformed documents, unknown fields, and invalid variables return standard GraphQL `errors` without executing the operation. Resolver errors use `extensions.code`: `BAD_USER_INPUT` for repository, ID, pagination, or operation-cost input, `NOT_FOUND` when `data.scan` is null for an unknown ID, and `INTERNAL_SERVER_ERROR` for sanitized unexpected failures. An overloaded `submitScan` mutation returns HTTP 503 with `Retry-After: 1`, `data: null`, and a `scan submission backlog is full` GraphQL error with `extensions.code: SERVICE_UNAVAILABLE`. When `API_TOKEN` is configured, add `Authorization: Bearer <API_TOKEN>` to GraphQL requests just as for REST and readiness requests.
 
 Other endpoints:
 
@@ -311,8 +313,10 @@ When `API_TOKEN` is set, every endpoint except `GET /health` requires `Authoriza
 | `API_TOKEN` | unset | Optional bearer token for API and readiness requests. |
 | `SCAN_WORKERS` | `2` | Concurrent scan workers, from 1 to 64. |
 | `API_CONCURRENCY` | `16` | Concurrent metadata/finding database reads, from 1 to 1,024. |
+| `API_MAX_PENDING_SUBMISSIONS` | `1024` | Maximum occupied submission-backlog slots, including waiting and persisting requests, from 1 to 1,000,000. |
 | `CLONE_TIMEOUT_MS` | `300000` | Clone deadline in milliseconds, from 1,000 to 86,400,000. |
 | `CLONE_MAX_BYTES` | `1073741824` | Maximum observed clone size in bytes (1 GiB), from 1 MiB to 1 TiB; includes `.git`. |
+| `REPORT_MAX_VULNERABILITY_BYTES` | `1048576` | Maximum raw JSON bytes per vulnerability (1 MiB), from 1 byte to 1 GiB; enforced before parsing. |
 | `TRIVY_MODE` | `local` | `local` or `server`. |
 | `TRIVY_SERVERS` | empty | Comma-separated HTTP(S) Trivy server URLs; required in server mode. |
 | `TRIVY_TOKEN` | unset | Token passed to the Trivy client through its environment, never through command-line arguments. |
@@ -333,7 +337,7 @@ Invalid configuration stops startup with a descriptive error. Logs are structure
 
 Domain and service code do not import transport or infrastructure implementations. Job metadata, findings, and audit have separate APIs; state changes and their audit events commit in one Prisma transaction through `ScanUnitOfWork`. Worker scheduling depends on `ScannerAvailability`, not the Trivy server pool.
 
-The HTTP server accepts at most 1,024 simultaneous connections and listens with a 10,000-entry backlog. `API_CONCURRENCY` bounds status and finding-page reads; submissions are serialized in transactions containing at most 100 jobs and their audit events. At the connection limit, Node resets excess connections, so burst clients need bounded retry logic. This protects memory without running clone/scan work in request handlers.
+The HTTP server accepts at most 1,024 simultaneous connections and listens with a 10,000-entry backlog. `API_CONCURRENCY` bounds status and finding-page reads. `API_MAX_PENDING_SUBMISSIONS` bounds the submission backlog across both requests waiting for a batch and batches currently persisting; excess submissions fail immediately instead of joining an unbounded queue. Submissions are serialized in transactions containing at most 100 jobs and their audit events, and each backlog slot is released only after its persistence attempt settles, including when the client disconnects. At the connection limit, Node resets excess connections, so burst clients need bounded retry logic. These bounds protect memory without running clone/scan work in request handlers.
 
 Before recovering jobs or starting workers, startup removes every orphaned entry under the application-owned `os.tmpdir()/code-guardian/` root and logs the removal count. A sweep failure stops startup. This relies on the documented single-instance deployment; never run a second active instance against the same workspace root.
 
@@ -341,7 +345,7 @@ Each job uses `os.tmpdir()/code-guardian/<scanId>/`. The pipeline checks free di
 
 `CLONE_MAX_BYTES` is enforced by a once-per-second directory walk during cloning and again after Git exits. Oversize clones abort with `CLONE_SIZE_EXCEEDED`; the walk streams directory entries and counts logical file bytes, including `.git`. Polling cannot prevent a fast writer from temporarily exceeding the observed byte cap, and logical bytes are not allocated disk blocks. Use an externally enforced workspace filesystem quota when a hard instantaneous disk ceiling is required.
 
-The report reader composes `stream-json`'s parser, `pick` with an exact `Results.<index>.Vulnerabilities.<index>` path filter, and `streamValues`. Node's stream pipeline supplies backpressure and cleans up on malformed input or early consumer exit. The application report service performs domain filtering for `Severity === "CRITICAL"` and writes batches of 500. Malformed CRITICAL records are skipped rather than failing the job; the `report parsing completed` log includes `skippedMalformedCritical` alongside `stored`. Invalid JSON and reader/storage failures still fail the scan. The pipeline never calls `fs.readFile` or `JSON.parse` on report content.
+The report reader composes `stream-json`'s parser, `pick` with an exact `Results.<index>.Vulnerabilities.<index>` path filter, and `streamValues`. Before the parser can materialize a finding, a streaming transform enforces `REPORT_MAX_VULNERABILITY_BYTES` against the raw JSON bytes of each individual `Results.<index>.Vulnerabilities.<index>` value, including its strings, nested containers, and syntax. This is a per-vulnerability limit, not a whole-report limit; an oversized value is never emitted and fails the scan with `REPORT_PROCESSING_FAILED`. Node's stream pipeline supplies backpressure and cleans up on malformed input or early consumer exit. The application report service performs domain filtering for `Severity === "CRITICAL"` and writes batches of 500. Malformed CRITICAL records are skipped rather than failing the job; the `report parsing completed` log includes `skippedMalformedCritical` alongside `stored`. Invalid JSON and reader/storage failures still fail the scan. The pipeline never calls `fs.readFile` or `JSON.parse` on report content.
 
 Status polls read only job metadata. Unparameterized finished responses retrieve findings in stable cursor pages of 500 and stream the existing full `criticalVulnerabilities` JSON array incrementally, without creating an all-findings array in the service or Fastify. Requests with `limit` or `cursor` return one bounded array page instead. A storage failure after full-response streaming starts aborts the response; clients must reject truncated JSON rather than accepting partial findings.
 

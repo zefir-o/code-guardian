@@ -5,19 +5,25 @@ import pino from "pino";
 import { buildHttpServer, HTTP_MAX_CONNECTIONS } from "../../src/controller/http-server.js";
 import type { FastifyInstance } from "fastify";
 import { InvalidRepositoryUrlError, ScanSubmissionOverloadError } from "../../src/service/errors.js";
+import type { FindingStore } from "../../src/service/ports/finding-store.js";
+import type { JobStore } from "../../src/service/ports/job-store.js";
+import type { ScanUnitOfWork } from "../../src/service/ports/unit-of-work.js";
 import type { ReadinessService } from "../../src/service/readiness-service.js";
-import type { ScanPageOptions, ScanResult, ScanService } from "../../src/service/scan-service.js";
-import { createFinding } from "../helpers/factories.js";
+import { ScanService } from "../../src/service/scan-service.js";
+import type { ScanPageOptions, ScanResult } from "../../src/service/scan-service.js";
+import { ScanSubmissionBatcher } from "../../src/service/scan-submission-batcher.js";
+import { createFinding, createJob, deferred, silentLogger } from "../helpers/factories.js";
 
 interface HttpOverrides {
   apiToken?: string;
+  service?: ScanService;
   submitScan?: ScanService["submitScan"];
   getScan?: ScanService["getScan"];
   isReady?: ReadinessService["isReady"];
 }
 
 async function httpServer(t: TestContext, overrides: HttpOverrides = {}): Promise<FastifyInstance> {
-  const service = {
+  const service = overrides.service ?? {
     async submitScan(repositoryUrl: string) {
       if (overrides.submitScan) return overrides.submitScan(repositoryUrl);
       throw new Error("unexpected submit");
@@ -96,6 +102,65 @@ test("returns 503 with Retry-After and a stable body when submissions are overlo
   assert.equal(response.statusCode, 503);
   assert.equal(response.headers["retry-after"], "1");
   assert.deepEqual(response.json(), { error: "scan submission backlog is full" });
+});
+
+test("releases submission capacity after a disconnected client's persistence settles", async (t) => {
+  const started = deferred<void>();
+  const release = deferred<void>();
+  let generated = 0;
+  let transactions = 0;
+  const unitOfWork: ScanUnitOfWork = {
+    async run(work) {
+      transactions += 1;
+      if (transactions === 1) {
+        started.resolve();
+        await release.promise;
+      }
+      return work({
+        jobs: {
+          async createJob(input: Parameters<JobStore["createJob"]>[0]) {
+            return createJob({ id: input.id, repositoryUrl: input.repositoryUrl });
+          },
+        } as JobStore,
+        audit: { async record() {} },
+      });
+    },
+  };
+  const submissions = new ScanSubmissionBatcher(
+    unitOfWork,
+    () => `scan-${generated++}`,
+    silentLogger,
+    100,
+    1,
+  );
+  const service = new ScanService(
+    {} as JobStore,
+    {} as FindingStore,
+    unitOfWork,
+    silentLogger,
+    () => `scan-${generated++}`,
+    undefined,
+    submissions,
+  );
+  const app = await httpServer(t, { service });
+  const payload = { repositoryUrl: "https://github.com/owner/repo" };
+
+  const disconnected = app.inject({
+    method: "POST",
+    url: "/api/scan",
+    payload,
+    simulate: { end: true, split: false, error: false, close: true },
+  });
+  await started.promise;
+  const overloaded = await app.inject({ method: "POST", url: "/api/scan", payload });
+  assert.equal(overloaded.statusCode, 503);
+  assert.equal(generated, 0);
+
+  release.resolve();
+  assert.equal((await disconnected).statusCode, 202);
+  const accepted = await app.inject({ method: "POST", url: "/api/scan", payload });
+  assert.equal(accepted.statusCode, 202);
+  assert.deepEqual(accepted.json(), { scanId: "scan-1", status: "Queued" });
 });
 
 test("keeps health public and enforces bearer authentication everywhere else", async (t) => {
