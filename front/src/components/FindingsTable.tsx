@@ -16,7 +16,7 @@ export function FindingsTable({ findings, nextCursor, loadingMore, error, onShow
         <p className="empty-results">No critical vulnerabilities found.</p>
       ) : (
         <div className="table-scroll">
-          <table>
+          <table aria-labelledby="results-title">
             <thead>
               <tr>
                 <th scope="col">Vulnerability ID</th>

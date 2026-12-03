@@ -1,17 +1,20 @@
 import { FindingsTable } from "./components/FindingsTable";
 import { ScanForm } from "./components/ScanForm";
+import { ScanHistory } from "./components/ScanHistory";
 import { ScanStatus } from "./components/ScanStatus";
 import { useScan } from "./useScan";
 
 export default function App() {
   const {
-    scan,
+    scans,
+    selectedScan,
     requestError,
     findingError,
     submitting,
     loadingMore,
     canRetry,
     startScan,
+    selectScan,
     retryScan,
     loadMoreFindings,
   } = useScan();
@@ -25,13 +28,21 @@ export default function App() {
 
         <ScanForm submitting={submitting} onSubmit={startScan} />
 
-        {scan && (
+        {scans.length > 0 && (
+          <ScanHistory
+            scans={scans}
+            selectedScanId={selectedScan?.scanId ?? null}
+            onSelect={selectScan}
+          />
+        )}
+
+        {selectedScan && (
           <section className="status-panel">
-            <ScanStatus scan={scan} />
-            {scan.status === "Finished" && (
+            <ScanStatus scan={selectedScan} />
+            {selectedScan.status === "Finished" && (
               <FindingsTable
-                findings={scan.criticalVulnerabilities}
-                nextCursor={scan.nextCursor}
+                findings={selectedScan.criticalVulnerabilities}
+                nextCursor={selectedScan.nextCursor}
                 loadingMore={loadingMore}
                 error={findingError}
                 onShowMore={loadMoreFindings}

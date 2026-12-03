@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getScan, HttpError, submitScan } from "./client";
 import { ResponseValidationError } from "./parse";
-import type { ScanResponse } from "./types";
+import type { ScanHistoryEntry } from "./types";
 
 const POLL_INTERVAL_MS = 2000;
 const RETRY_DELAYS_MS = [2000, 4000, 8000] as const;
@@ -21,63 +21,113 @@ function isRetryable(error: unknown): boolean {
   return true;
 }
 
+function withoutKey<T>(values: Record<string, T>, key: string): Record<string, T> {
+  if (!(key in values)) return values;
+  const next = { ...values };
+  delete next[key];
+  return next;
+}
+
+function waitForPoll(delay: number, signal: AbortSignal): Promise<boolean> {
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = window.setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, delay);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 export function useScan() {
-  const [scan, setScan] = useState<ScanResponse | null>(null);
-  const [requestError, setRequestError] = useState<string | null>(null);
+  const [scans, setScans] = useState<ScanHistoryEntry[]>([]);
+  const [selectedScanId, setSelectedScanId] = useState<string | null>(null);
+  const [submissionError, setSubmissionError] = useState<string | null>(null);
+  const [statusErrors, setStatusErrors] = useState<Record<string, string>>({});
   const [findingError, setFindingError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
-  const [canRetry, setCanRetry] = useState(false);
-  const [retryAttempt, setRetryAttempt] = useState(0);
+  const [retryRequired, setRetryRequired] = useState<Record<string, boolean>>({});
+  const [retryAttempts, setRetryAttempts] = useState<Record<string, number>>({});
   const submissionController = useRef<AbortController | null>(null);
   const findingController = useRef<AbortController | null>(null);
+  const pollingControllers = useRef(new Map<string, AbortController>());
 
-  useEffect(() => {
-    return () => {
-      submissionController.current?.abort();
-      findingController.current?.abort();
-    };
+  const selectedScan = useMemo(
+    () => scans.find((entry) => entry.scan.scanId === selectedScanId)?.scan ?? null,
+    [scans, selectedScanId],
+  );
+
+  const pollScan = useCallback(async (scanId: string, controller: AbortController) => {
+    let retryCount = 0;
+    let delay = POLL_INTERVAL_MS;
+
+    try {
+      while (!controller.signal.aborted) {
+        if (!await waitForPoll(delay, controller.signal)) return;
+        delay = POLL_INTERVAL_MS;
+
+        try {
+          const nextScan = await getScan(scanId, controller.signal, { limit: FINDING_PAGE_SIZE });
+          if (controller.signal.aborted) return;
+          setSubmissionError(null);
+          setStatusErrors((current) => withoutKey(current, scanId));
+          setRetryRequired((current) => withoutKey(current, scanId));
+          setScans((current) => current.map((entry) => (
+            entry.scan.scanId === scanId ? { ...entry, scan: nextScan } : entry
+          )));
+          retryCount = 0;
+          if (nextScan.status === "Finished" || nextScan.status === "Failed") return;
+        } catch (error) {
+          if (controller.signal.aborted || isAbortError(error)) return;
+          const retryDelay = RETRY_DELAYS_MS[retryCount];
+          if (retryDelay !== undefined && isRetryable(error)) {
+            retryCount += 1;
+            delay = retryDelay;
+            setStatusErrors((current) => ({
+              ...current,
+              [scanId]: `Status update failed: ${errorMessage(error)} Retrying in ${retryDelay / 1000} seconds.`,
+            }));
+          } else {
+            setStatusErrors((current) => ({
+              ...current,
+              [scanId]: `Status update failed: ${errorMessage(error)}`,
+            }));
+            setRetryRequired((current) => ({ ...current, [scanId]: true }));
+            return;
+          }
+        }
+      }
+    } finally {
+      if (pollingControllers.current.get(scanId) === controller) {
+        pollingControllers.current.delete(scanId);
+      }
+    }
   }, []);
 
   useEffect(() => {
-    if (!scan || scan.status === "Finished" || scan.status === "Failed") return;
-
-    let active = true;
-    let retryCount = 0;
-    let timer: number;
-    const controller = new AbortController();
-
-    async function poll(): Promise<void> {
-      if (!scan) return;
-      try {
-        const nextScan = await getScan(scan.scanId, controller.signal, { limit: FINDING_PAGE_SIZE });
-        if (!active) return;
-        setRequestError(null);
-        setCanRetry(false);
-        setScan(nextScan);
-      } catch (error) {
-        if (!active || isAbortError(error)) return;
-        const retryDelay = RETRY_DELAYS_MS[retryCount];
-        if (retryDelay !== undefined && isRetryable(error)) {
-          retryCount += 1;
-          setRequestError(
-            `Status update failed: ${errorMessage(error)} Retrying in ${retryDelay / 1000} seconds.`,
-          );
-          timer = window.setTimeout(() => void poll(), retryDelay);
-        } else {
-          setRequestError(`Status update failed: ${errorMessage(error)}`);
-          setCanRetry(true);
-        }
-      }
+    for (const entry of scans) {
+      const scan = entry.scan;
+      if (scan.status === "Finished" || scan.status === "Failed") continue;
+      if (pollingControllers.current.has(scan.scanId)) continue;
+      const controller = new AbortController();
+      pollingControllers.current.set(scan.scanId, controller);
+      void pollScan(scan.scanId, controller);
     }
+  }, [scans, retryAttempts, pollScan]);
 
-    timer = window.setTimeout(() => void poll(), POLL_INTERVAL_MS);
+  useEffect(() => {
+    const controllers = pollingControllers.current;
     return () => {
-      active = false;
-      window.clearTimeout(timer);
-      controller.abort();
+      submissionController.current?.abort();
+      findingController.current?.abort();
+      for (const controller of controllers.values()) controller.abort();
+      controllers.clear();
     };
-  }, [scan, retryAttempt]);
+  }, []);
 
   const startScan = useCallback(async (repositoryUrl: string) => {
     const normalizedUrl = repositoryUrl.trim();
@@ -89,18 +139,24 @@ export function useScan() {
     const controller = new AbortController();
     submissionController.current = controller;
     setSubmitting(true);
-    setRequestError(null);
+    setSubmissionError(null);
     setFindingError(null);
     setLoadingMore(false);
-    setCanRetry(false);
-    setScan(null);
 
     try {
       const submission = await submitScan(normalizedUrl, controller.signal);
-      if (submissionController.current === controller) setScan(submission);
+      if (submissionController.current === controller) {
+        setScans((current) => [
+          { repositoryUrl: normalizedUrl, scan: submission },
+          ...current.filter((entry) => entry.scan.scanId !== submission.scanId),
+        ]);
+        setSelectedScanId(submission.scanId);
+        setStatusErrors((current) => withoutKey(current, submission.scanId));
+        setRetryRequired((current) => withoutKey(current, submission.scanId));
+      }
     } catch (error) {
       if (submissionController.current === controller && !isAbortError(error)) {
-        setRequestError(`Could not start scan: ${errorMessage(error)}`);
+        setSubmissionError(`Could not start scan: ${errorMessage(error)}`);
       }
     } finally {
       if (submissionController.current === controller) {
@@ -110,11 +166,20 @@ export function useScan() {
     }
   }, []);
 
-  const loadMoreFindings = useCallback(async () => {
-    if (scan?.status !== "Finished" || !scan.nextCursor || findingController.current) return;
+  const selectScan = useCallback((scanId: string) => {
+    findingController.current?.abort();
+    findingController.current = null;
+    setSelectedScanId(scanId);
+    setSubmissionError(null);
+    setFindingError(null);
+    setLoadingMore(false);
+  }, []);
 
-    const scanId = scan.scanId;
-    const cursor = scan.nextCursor;
+  const loadMoreFindings = useCallback(async () => {
+    if (selectedScan?.status !== "Finished" || !selectedScan.nextCursor || findingController.current) return;
+
+    const scanId = selectedScan.scanId;
+    const cursor = selectedScan.nextCursor;
     const controller = new AbortController();
     findingController.current = controller;
     setLoadingMore(true);
@@ -126,16 +191,20 @@ export function useScan() {
         throw new ResponseValidationError("The server returned an invalid finding page.");
       }
       if (findingController.current === controller) {
-        setScan((current) => {
-          if (current?.scanId !== scanId || current.status !== "Finished" || current.nextCursor !== cursor) {
-            return current;
+        setScans((current) => current.map((entry) => {
+          const scan = entry.scan;
+          if (scan.scanId !== scanId || scan.status !== "Finished" || scan.nextCursor !== cursor) {
+            return entry;
           }
           return {
-            ...current,
-            criticalVulnerabilities: [...current.criticalVulnerabilities, ...nextPage.criticalVulnerabilities],
-            nextCursor: nextPage.nextCursor,
+            ...entry,
+            scan: {
+              ...scan,
+              criticalVulnerabilities: [...scan.criticalVulnerabilities, ...nextPage.criticalVulnerabilities],
+              nextCursor: nextPage.nextCursor,
+            },
           };
-        });
+        }));
       }
     } catch (error) {
       if (findingController.current === controller && !isAbortError(error)) {
@@ -147,22 +216,28 @@ export function useScan() {
         setLoadingMore(false);
       }
     }
-  }, [scan]);
+  }, [selectedScan]);
 
   const retryScan = useCallback(() => {
-    setRequestError(null);
-    setCanRetry(false);
-    setRetryAttempt((attempt) => attempt + 1);
-  }, []);
+    if (!selectedScanId) return;
+    setStatusErrors((current) => withoutKey(current, selectedScanId));
+    setRetryRequired((current) => withoutKey(current, selectedScanId));
+    setRetryAttempts((current) => ({
+      ...current,
+      [selectedScanId]: (current[selectedScanId] ?? 0) + 1,
+    }));
+  }, [selectedScanId]);
 
   return {
-    scan,
-    requestError,
+    scans,
+    selectedScan,
+    requestError: submissionError ?? (selectedScanId ? statusErrors[selectedScanId] ?? null : null),
     findingError,
     submitting,
     loadingMore,
-    canRetry,
+    canRetry: selectedScanId ? retryRequired[selectedScanId] ?? false : false,
     startScan,
+    selectScan,
     retryScan,
     loadMoreFindings,
   };

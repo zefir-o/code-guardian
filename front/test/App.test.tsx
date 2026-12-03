@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi, type Mock } from "vitest";
 import App from "../src/App";
 import type { CriticalVulnerability } from "../src/types";
@@ -66,8 +66,8 @@ describe("App", () => {
     submitRepository();
     await flushRequests();
 
-    expect(screen.getByText("scan-1")).toBeInTheDocument();
-    expect(screen.getByText("Queued")).toHaveAttribute("aria-live", "polite");
+    expect(screen.getByText("scan-1", { selector: ".scan-id code" })).toBeInTheDocument();
+    expect(screen.getByText("Queued", { selector: "[aria-live]" })).toHaveAttribute("aria-live", "polite");
     expect(screen.getByText("Checking for updates every two seconds.")).toHaveAttribute("aria-live", "polite");
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock).toHaveBeenNthCalledWith(
@@ -86,7 +86,7 @@ describe("App", () => {
       "/api/scan/scan-1?limit=200",
       expect.objectContaining({ signal: expect.anything() }),
     );
-    expect(screen.getByText("Scanning")).toBeInTheDocument();
+    expect(screen.getByText("Scanning", { selector: "[aria-live]" })).toBeInTheDocument();
   });
 
   it("renders every loaded critical vulnerability and stops polling after Finished", async () => {
@@ -115,7 +115,8 @@ describe("App", () => {
     expect(screen.getAllByText("1.0.0")).toHaveLength(2);
     expect(screen.getAllByText("CRITICAL")).toHaveLength(2);
     expect(screen.getAllByText("—")).toHaveLength(2);
-    expect(screen.getAllByRole("row")).toHaveLength(3);
+    const findingsTable = screen.getByRole("table", { name: "Critical vulnerabilities (2)" });
+    expect(within(findingsTable).getAllByRole("row")).toHaveLength(3);
 
     await advanceTime(10000);
     expect(fetchMock).toHaveBeenCalledTimes(2);
@@ -144,8 +145,9 @@ describe("App", () => {
     expect(screen.getByText("CVE-1")).toBeInTheDocument();
     expect(screen.getByText("CVE-2")).toBeInTheDocument();
     expect(screen.getByText("Critical vulnerabilities (2)")).toBeInTheDocument();
-    expect(screen.getByRole("table").closest("[aria-live]")).toBeNull();
-    expect(screen.getByText("Finished")).toHaveAttribute("aria-live", "polite");
+    const findingsTable = screen.getByRole("table", { name: "Critical vulnerabilities (2)" });
+    expect(findingsTable.closest("[aria-live]")).toBeNull();
+    expect(screen.getByText("Finished", { selector: "[aria-live]" })).toHaveAttribute("aria-live", "polite");
     expect(screen.queryByRole("button", { name: "Show more" })).not.toBeInTheDocument();
   });
 
@@ -182,7 +184,7 @@ describe("App", () => {
     await advanceTime(2000);
 
     expect(screen.getByText("No critical vulnerabilities found.")).toBeInTheDocument();
-    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+    expect(screen.queryByRole("table", { name: /Critical vulnerabilities/ })).not.toBeInTheDocument();
     await advanceTime(10000);
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
@@ -234,12 +236,12 @@ describe("App", () => {
     await advanceTime(1);
 
     expect(fetchMock).toHaveBeenCalledTimes(3);
-    expect(screen.getByText("Scanning")).toBeInTheDocument();
+    expect(screen.getByText("Scanning", { selector: "[aria-live]" })).toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 
     await advanceTime(2000);
     expect(fetchMock).toHaveBeenCalledTimes(4);
-    expect(screen.getByText("Finished")).toBeInTheDocument();
+    expect(screen.getByText("Finished", { selector: "[aria-live]" })).toBeInTheDocument();
   });
 
   it("stops immediately after a non-retryable HTTP error", async () => {
@@ -299,7 +301,7 @@ describe("App", () => {
       "/api/scan/scan-1?limit=200",
       expect.objectContaining({ signal: expect.anything() }),
     );
-    expect(screen.getByText("Finished")).toBeInTheDocument();
+    expect(screen.getByText("Finished", { selector: "[aria-live]" })).toBeInTheDocument();
   });
 
   it("does not retry a malformed successful response", async () => {
@@ -376,5 +378,43 @@ describe("App", () => {
     expect(pageSignal).toBeInstanceOf(AbortSignal);
     unmount();
     expect(pageSignal?.aborted).toBe(true);
+  });
+
+  it("keeps a selectable session history with findings below the scan table", async () => {
+    vi.useFakeTimers();
+    const first = finding("CVE-1");
+    const second = finding("CVE-2");
+    const fetchMock = mockFetch(
+      jsonResponse({ scanId: "scan-1", status: "Queued" }),
+      finished([first]),
+      jsonResponse({ scanId: "scan-2", status: "Queued" }),
+      jsonResponse({ scanId: "scan-2", status: "Finished", criticalVulnerabilities: [second] }),
+    );
+    render(<App />);
+    submitRepository("https://github.com/owner/first");
+    await flushRequests();
+    await advanceTime(2000);
+
+    submitRepository("https://github.com/owner/second");
+    await flushRequests();
+
+    const history = screen.getByRole("table", { name: "Scans this session" });
+    expect(within(history).getByText("https://github.com/owner/first")).toBeInTheDocument();
+    expect(within(history).getByText("https://github.com/owner/second")).toBeInTheDocument();
+    expect(within(history).getAllByRole("button", { name: /View scan/ })).toHaveLength(2);
+    expect(within(history).getAllByRole("row")).toHaveLength(3);
+    expect(screen.getByText("scan-2", { selector: ".scan-id code" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "View scan scan-1" }));
+    expect(screen.getByText("CVE-1")).toBeInTheDocument();
+    expect(screen.queryByText("CVE-2")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "View scan scan-2" }));
+    expect(screen.queryByText("CVE-1")).not.toBeInTheDocument();
+    expect(screen.getByText("Queued", { selector: "[aria-live]" })).toBeInTheDocument();
+
+    await advanceTime(2000);
+    expect(screen.getByText("CVE-2")).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(4);
   });
 });

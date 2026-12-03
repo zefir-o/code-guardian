@@ -10,7 +10,7 @@ function jsonResponse(body: unknown): Response {
 }
 
 describe("useScan", () => {
-  it("aborts an old poll and preserves the replacement scan", async () => {
+  it("keeps the previous scan and its poll when a replacement is submitted", async () => {
     vi.useFakeTimers();
     let oldPollSignal: AbortSignal | null | undefined;
     const fetchMock = vi
@@ -36,8 +36,44 @@ describe("useScan", () => {
       await result.current.startScan("https://github.com/owner/second");
     });
 
-    expect(oldPollSignal?.aborted).toBe(true);
-    expect(result.current.scan).toEqual({ scanId: "scan-2", status: "Queued" });
+    expect(oldPollSignal?.aborted).toBe(false);
+    expect(result.current.scans.map((entry) => entry.scan.scanId)).toEqual(["scan-2", "scan-1"]);
+    expect(result.current.selectedScan).toEqual({ scanId: "scan-2", status: "Queued" });
     expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("polls every active scan independently", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ scanId: "scan-1", status: "Queued" }))
+      .mockResolvedValueOnce(jsonResponse({ scanId: "scan-2", status: "Queued" }))
+      .mockImplementation((input) => {
+        if (String(input).includes("/scan-1")) {
+          return Promise.resolve(jsonResponse({ scanId: "scan-1", status: "Finished", criticalVulnerabilities: [] }));
+        }
+        return Promise.resolve(jsonResponse({ scanId: "scan-2", status: "Scanning" }));
+      });
+    vi.stubGlobal("fetch", fetchMock);
+    const { result } = renderHook(() => useScan());
+
+    await act(async () => {
+      await result.current.startScan("https://github.com/owner/first");
+      await result.current.startScan("https://github.com/owner/second");
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/scan/scan-1?limit=200",
+      expect.objectContaining({ signal: expect.anything() }),
+    );
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/scan/scan-2?limit=200",
+      expect.objectContaining({ signal: expect.anything() }),
+    );
+    expect(result.current.scans.map((entry) => entry.scan.status)).toEqual(["Scanning", "Finished"]);
   });
 });

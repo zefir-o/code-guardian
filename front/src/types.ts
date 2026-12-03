@@ -28,3 +28,8 @@ export type ScanResponse =
       criticalVulnerabilities: CriticalVulnerability[];
       nextCursor?: string;
     };
+
+export interface ScanHistoryEntry {
+  repositoryUrl: string;
+  scan: ScanResponse;
+}
