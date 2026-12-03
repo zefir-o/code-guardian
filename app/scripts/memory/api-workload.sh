@@ -7,7 +7,7 @@ log=/tmp/code-guardian-api.log
 client_evidence=/tmp/code-guardian-api-evidence.json
 monitor_result=/tmp/code-guardian-process-evidence.json
 rm -f "$log" "$client_evidence" "$monitor_result"
-rm -rf /tmp/code-guardian
+rm -rf /workspace/code-guardian
 
 peak_path=/sys/fs/cgroup/memory.peak
 [[ -r "$peak_path" ]] || peak_path=/sys/fs/cgroup/memory.max_usage_in_bytes
@@ -72,7 +72,7 @@ API_LOG="$log" API_RESULT_PATH="$client_evidence" MONITOR_RESULT="$monitor_resul
   if (monitor.maxObservedManagedGitProcesses > 1 || monitor.maxObservedManagedTrivyProcesses > 1 || monitor.maxObservedTrivyProcesses > 1) {
     throw new Error(`managed subprocess bound exceeded: ${JSON.stringify(monitor)}`);
   }
-  const workspace = "/tmp/code-guardian";
+  const workspace = "/workspace/code-guardian";
   if (fs.existsSync(workspace) && fs.readdirSync(workspace).length !== 0) throw new Error("scan workspaces remain");
   const client = JSON.parse(fs.readFileSync(process.env.API_RESULT_PATH, "utf8"));
   console.log(JSON.stringify({
@@ -86,4 +86,4 @@ API_LOG="$log" API_RESULT_PATH="$client_evidence" MONITOR_RESULT="$monitor_resul
   }));
 '
 rm -f "$log" "$client_evidence" "$monitor_result"
-rm -rf /tmp/code-guardian
+rm -rf /workspace/code-guardian

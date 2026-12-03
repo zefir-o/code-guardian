@@ -96,6 +96,48 @@ them; they are no longer accepted implementation behavior.
 - **`job_events` table** — persisted audit trail of every state transition.
 - Single app instance only; multi-replica deployment is documented future
   work (needs DB job-claiming + PostgreSQL).
+- **Container storage is directory-scoped and independently mounted.** Compose
+  mounts `APP_DATA_SOURCE` (default `app-data`) at `/app/data` and
+  `APP_WORKSPACE_SOURCE` (default `app-workspace`) at `/workspace`, with
+  `TMPDIR=/workspace`. The stable `code-guardian` project and `app-data` key
+  preserve the existing named-volume identity. Absolute host paths select bind
+  mounts; the complete data directory keeps SQLite sidecars with the database,
+  and UID 1000 must be able to write both directories.
+- Named volumes survive ordinary `down`; `down --volumes` is an explicit data-
+  destruction operation. Workspace capacity belongs to an externally
+  provisioned filesystem/device/quota, not Compose. The verification `tmpfs`
+  is failure injection only and is not physical limited-device evidence.
+
+## Benchmark package boundary
+
+- The operational benchmark is a self-contained top-level `bench/` npm package,
+  separate from the production `app/` package. Its source, Prisma schema and
+  migrations, generated client, CLI scripts, tests, local database, and lockfile
+  stay under `bench/`; application builds and tests do not include them.
+- Run benchmark setup and commands from `bench/`: `npm ci`,
+  `npm run benchmark:deploy`, `npm run bench`, `npm run bench:report`,
+  `npm run bench:compare`, and `npm run bench:resume`. Application commands
+  remain in `app/`. Neither package imports test helpers or source across the
+  package boundary.
+- `docker-compose.yml` owns only the application and optional verification/
+  Trivy-server services. `docker-compose.benchmark.yml` owns only the benchmark
+  in the separate `code-guardian-benchmark` project. It joins the stable
+  external application network, requires an existing `BENCHMARK_TARGET`, and
+  has no `depends_on` or application lifecycle operations.
+- The benchmark image contains no Git/Trivy; the production image contains no
+  benchmark assets. Benchmark history lives only in `benchmark-data` at
+  `/bench/data`. Benchmark cleanup never selects application containers or
+  volumes. Old history migration is an explicit quiesced read-only copy, never
+  an automatic move or deletion.
+- The WSL wrapper requires an existing ready application and never issues
+  application `up`, `down`, `kill`, or `restart`. A built-in-only compiled
+  sampler crosses into `exec` through stdin and emits JSONL through host-owned
+  stdout evidence; the benchmark reads that directory read-only. Post-stop
+  draining precedes read-only reports and database evidence export.
+- Wrapper measurements are `attached-container` and non-independent because
+  the target predates the run. Cleanup checks application identity and database
+  fingerprints. The target-failure control uses an unreachable loopback target,
+  never an application kill, and missing accounting remains inconclusive.
 
 ## Worker pool
 

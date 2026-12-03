@@ -42,7 +42,7 @@ fixture_bytes="$(stat -c %s "$fixture")"
 (( fixture_bytes >= 500 * 1024 * 1024 ))
 rm -rf "$workdir"
 [[ ! -e "$workdir" ]]
-if compgen -G '/tmp/code-guardian-self-test-*' >/dev/null; then
+if compgen -G '/workspace/code-guardian-self-test-*' >/dev/null; then
   echo 'temporary self-test database remains' >&2
   exit 1
 fi

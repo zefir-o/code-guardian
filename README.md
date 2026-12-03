@@ -15,7 +15,7 @@ For example, on 64-bit Windows, download `trivy_0.77.0_windows-64bit.zip` from t
 
 ## Install and run
 
-The application package and Docker build context live in `app/`. Run local npm commands from that directory:
+The application package and Docker build context live in `app/`. Run application npm commands from that directory:
 
 ```sh
 cd app
@@ -47,6 +47,24 @@ The Compose application uses:
 
 The numeric value is intentional: Compose `200m` means 200 MiB (209,715,200 bytes), whereas this configuration requests exactly 200,000,000 bytes. On the measured 4,096-byte-page WSL kernel, the effective cgroup limit is rounded down to **199,999,488 bytes**. The harness verifies both Docker's exact configured values and the effective limit. Rebuild the image to refresh its vulnerability databases; non-container local scans retain Trivy's normal update behavior.
 
+### Application data and scan-workspace storage
+
+Compose mounts the complete application data directory at `/app/data` and sets `TMPDIR=/workspace`, so scan clones/reports use `/workspace/code-guardian/` independently of SQLite. The defaults are the named volumes `app-data` and `app-workspace` (resolved as `code-guardian_app-data` and `code-guardian_app-workspace` in the default project). Keeping the project name and `app-data` key preserves the existing default database identity; recreating the container with the same mount reuses committed jobs, findings, and events.
+
+For host storage, set each source to an absolute directory path:
+
+```sh
+APP_DATA_SOURCE=/srv/code-guardian/data \
+APP_WORKSPACE_SOURCE=/srv/code-guardian/workspace \
+docker compose up -d app
+```
+
+Mount the **whole** data directory, not only `code-guardian.db`, so SQLite WAL/shared-memory sidecars remain beside the database. Both host directories must already exist and be writable by container UID 1000; startup or scan preparation fails visibly instead of switching to image-local storage. The application and workspace directories may be on different filesystems. Provision any capacity-limited workspace device, filesystem, or quota outside Compose, then pass its writable directory through `APP_WORKSPACE_SOURCE`; Compose does not impose a portable byte limit on a named volume or bind mount.
+
+`docker compose down` preserves named volumes. `docker compose down --volumes` deliberately deletes the application's named data and workspace volumes along with other project volumes, so use it only when that history is disposable. Persistent workspace contents can be inspected or cleared independently after abnormal container loss without touching the database volume.
+
+The verification-only `disk-full` service mounts a writable 1 MiB `tmpfs` at `/workspace`. This is deterministic failure injection, not evidence that Compose enforces real disk capacity or that a physical limited device was tested.
+
 ### Build and run through WSL
 
 From the repository checkout in WSL Ubuntu:
@@ -69,9 +87,9 @@ Run the complete suite through WSL after building:
 bash app/scripts/memory/verify-wsl.sh all
 ```
 
-Individual commands are `missing-accounting`, `negative-control`, `limits`, `fixture`, `local`, `server`, and `failures`. Results are written as structured JSON under `tmp/memory-evidence/`. Every positive workload runs in a fresh container with an anonymous database volume. The runner uses cgroup v2 `memory.max`, `memory.swap.max`, and `memory.peak`, with v1 limit/swap/`memory.max_usage_in_bytes` fallbacks. Docker's OOM and exit state are checked on the host. Missing accounting, incorrect enforcement, OOM, a peak above the effective limit, incorrect results, and incomplete cleanup all fail.
+Individual commands are `missing-accounting`, `negative-control`, `limits`, `fixture`, `local`, `server`, and `failures`. Results are written as structured JSON under `tmp/memory-evidence/`. Every positive workload runs in a fresh container with anonymous database and workspace volumes; `disk-full` uses its verification tmpfs instead. The runner uses cgroup v2 `memory.max`, `memory.swap.max`, and `memory.peak`, with v1 limit/swap/`memory.max_usage_in_bytes` fallbacks. Docker's OOM and exit state are checked on the host. Missing accounting, incorrect enforcement, OOM, a peak above the effective limit, incorrect results, and incomplete cleanup all fail.
 
-The fixture command generates and parses a 525 MiB report using Node 24 directly, then removes the fixture and verifies temporary database cleanup. `local` and `server` each submit two real OWASP NodeGoat scans, require immediate `Queued` responses, poll to `Finished`, reject non-CRITICAL findings, and verify one active pipeline and one managed Git/Trivy subprocess. Git's internal helper processes are counted separately. `failures` verifies `SCAN_FAILED` with a deliberately failing Trivy executable and `WORKSPACE_PREPARATION_FAILED` with a profiled 1 MiB `/tmp` filesystem.
+The fixture command generates and parses a 525 MiB report using Node 24 directly, then removes the fixture and verifies temporary database cleanup. `local` and `server` each submit two real OWASP NodeGoat scans, require immediate `Queued` responses, poll to `Finished`, reject non-CRITICAL findings, and verify one active pipeline and one managed Git/Trivy subprocess. Git's internal helper processes are counted separately. `failures` verifies `SCAN_FAILED` with a deliberately failing Trivy executable and `WORKSPACE_PREPARATION_FAILED` with a profiled writable 1 MiB `/workspace` tmpfs.
 
 For a manually managed server-mode run:
 
@@ -203,14 +221,16 @@ Trivy server traffic contains repository vulnerability data. Trivy does not prov
 
 ## Benchmark corpus and profiles
 
-The operational benchmark harness lives under `app/benchmark/` and uses `code-guardian-benchmark.db`, a database separate from the durable scan-job queue. Generate its Prisma client and apply only its committed migrations before the first run:
+The operational benchmark harness is a self-contained package under `bench/`, with its own lockfile, Prisma client, migrations, tests, and `bench/data/code-guardian-benchmark.db` database separate from the durable scan-job queue. Install it and apply only the benchmark migrations before the first run; installation generates the benchmark Prisma client:
 
 ```sh
-cd app
-npm run benchmark:generate
+cd bench
+npm ci
 npm run benchmark:deploy
 npm run bench -- corpus --cases 2000 --seed 1 --corpus-version v1
 ```
+
+Run all local benchmark npm commands from `bench/`, not `app/`. `npm run benchmark:generate` remains available when regenerating the client without reinstalling.
 
 The corpus command reports **2,000 cases** and per-category totals. Corpus `v1` covers valid OWASP NodeGoat URLs, syntactically valid nonexistent GitHub repositories, unsupported hosts and schemes, credentials, query/fragment and traversal forms, malformed URLs and JSON, non-URLs, missing/wrong-typed fields, and inert file/path/shell-injection strings. Identical version, seed, and count values reproduce IDs, bodies, categories, and expectations. Injection-like values are generated data only: the harness never executes them or resolves them as paths.
 
@@ -228,35 +248,87 @@ npm run bench -- --profile soak --duration 8h --real-scans 1 --max-db-size 1GiB
 
 **Validation HTTP load is not Git/Trivy throughput.** It measures rejection and HTTP handling without cloning or scanning. Only terminal `real-scan` cases with recorded resource evidence describe scanner behavior.
 
+### Independent container runtime
+
+Start the application first and wait for `/ready`. Build and run the benchmark through its separate Compose file/project; it contains no application service and never starts, recreates, or stops the target:
+
+```sh
+docker compose up -d app
+docker compose -f docker-compose.benchmark.yml build
+docker compose -f docker-compose.benchmark.yml run --rm benchmark --profile validation --cases 10
+docker compose -f docker-compose.benchmark.yml run --rm benchmark report --run <candidate-id>
+docker compose -f docker-compose.benchmark.yml run --rm benchmark resume --run <interrupted-id>
+```
+
+The default target is `http://app:3000` over the external network named `code-guardian`. If `APP_NETWORK` is customized, set the same value when starting the application and running the benchmark. For a remote existing target, override the URL and explicit allowlist instead:
+
+```sh
+BENCHMARK_TARGET=http://scanner.example:3000 \
+BENCHMARK_TARGET_ALLOWLIST=scanner.example:3000 \
+docker compose -f docker-compose.benchmark.yml run --rm benchmark --profile validation --cases 100
+```
+
+The external network must already exist and the target must be reachable; an unavailable target is recorded as a failure without any application repair or lifecycle action. The benchmark image has no Git or Trivy, and its container has no application-data mount.
+
+Benchmark history is stored only in `code-guardian-benchmark_benchmark-data` at `/bench/data`. It survives container replacement and ordinary `docker compose -f docker-compose.benchmark.yml down`. Remove only benchmark containers/networks with:
+
+```sh
+docker compose -f docker-compose.benchmark.yml down --remove-orphans
+```
+
+To discard benchmark history deliberately, use `docker compose -f docker-compose.benchmark.yml down --volumes`; this affects only benchmark-project resources and does not delete application volumes or `code-guardian.db`.
+
+For a one-time migration of old benchmark history, stop every old benchmark writer and leave the application database untouched. Copy only the old benchmark database and any live SQLite sidecars from a read-only old-volume mount, then restore UID 1000 ownership in the new benchmark volume:
+
+```sh
+docker run --rm --user root \
+  -v code-guardian_app-data:/old:ro \
+  -v code-guardian-benchmark_benchmark-data:/new \
+  --entrypoint bash code-guardian-benchmark:node24.14.1 -c '
+    for suffix in "" "-wal" "-shm"; do
+      if [ -f "/old/code-guardian-benchmark.db${suffix}" ]; then
+        cp "/old/code-guardian-benchmark.db${suffix}" /new/
+      fi
+    done
+    chown -R 1000:1000 /new
+  '
+```
+
+Verify report/resume behavior before using the migrated history. This optional copy neither modifies nor removes the old files and is not part of normal benchmark execution or cleanup.
+
 ### WSL Compose execution
 
-From the documented WSL Ubuntu checkout, the wrapper creates a fresh target and a generator in a separate cgroup, starts the app-side sampler, writes a report through the benchmark CLI, and retains evidence under `tmp/benchmark-evidence/<unique-run>/`:
+From the documented WSL Ubuntu checkout, start the application independently and wait for `/ready`. The wrapper requires that existing target; its application Compose array is limited to identity/readiness/exec observations, while a separate benchmark Compose array builds and runs the generator:
 
 ```sh
 cd /path/to/code-guardian
-bash app/scripts/benchmark/verify-wsl.sh smoke
-bash app/scripts/benchmark/verify-wsl.sh run --profile mixed --cases 2000 --seed 1 --real-scans 2 --max-duration 30m --max-db-size 256MiB
-bash app/scripts/benchmark/verify-wsl.sh run --profile real-scan --cases 2 --real-scans 2 --max-duration 30m --max-db-size 64MiB
-bash app/scripts/benchmark/verify-wsl.sh run --profile load --requests 100000 --concurrency 20 --rate 100 --max-duration 30m --max-db-size 512MiB
-bash app/scripts/benchmark/verify-wsl.sh run --profile soak --duration 8h --cases 2000 --real-scans 1 --max-db-size 1GiB
+docker compose up -d app
+bash bench/scripts/benchmark/verify-wsl.sh smoke
+bash bench/scripts/benchmark/verify-wsl.sh run --profile mixed --cases 2000 --seed 1 --real-scans 2 --max-duration 30m --max-db-size 256MiB
+bash bench/scripts/benchmark/verify-wsl.sh run --profile real-scan --cases 2 --real-scans 2 --max-duration 30m --max-db-size 64MiB
+bash bench/scripts/benchmark/verify-wsl.sh run --profile load --requests 100000 --concurrency 20 --rate 100 --max-duration 30m --max-db-size 512MiB
+bash bench/scripts/benchmark/verify-wsl.sh run --profile soak --duration 8h --cases 2000 --real-scans 1 --max-db-size 1GiB
 ```
 
 For another checkout, change only the mounted path. `smoke` runs ten validation cases. `run` accepts the normal benchmark CLI arguments; real GitHub scans are explicit and capped. The eight-hour command is the documented unattended soak profile, but routine verification uses long-cycle fake-clock tests plus a short real duration-bounded run.
 
-The wrapper checks readiness, records sampler output and Docker exit/OOM state, and saves `output.json`, `report.json`, `benchmark.db`, and `docker-state.json`. Fresh mode deletes only its uniquely named Compose project resources after preserving evidence. It never mounts `/var/run/docker.sock` into either container. To exercise an existing target explicitly:
+The wrapper extracts the self-contained compiled sampler from the benchmark image, streams its code to `docker compose exec` stdin, and writes JSONL to the host evidence directory through stdout. That directory is mounted read-only at `/evidence` in the benchmark container. After stopping only the sampler exec process, the wrapper drains complete JSONL records, then saves `output.json`, `drain.json`, `report.json`, `benchmark.db`, `samples.jsonl`, and Docker/OOM/workspace evidence under `tmp/benchmark-evidence/<unique-run>/`. No sampler files or benchmark database are written to application storage, and `/var/run/docker.sock` is never mounted.
+
+Cleanup removes only benchmark-project containers and preserves `benchmark-data` by default. Application container identity and database fingerprints are checked around every cleanup path. To use a durable project explicitly:
 
 ```sh
-BENCHMARK_COMPOSE_PROJECT=code-guardian bash app/scripts/benchmark/verify-wsl.sh attached --profile validation --cases 100 --max-duration 5m
+BENCHMARK_COMPOSE_PROJECT=code-guardian-benchmark bash bench/scripts/benchmark/verify-wsl.sh attached --profile validation --cases 100 --max-duration 5m
 ```
 
-Attached evidence is labelled non-independent and cleanup leaves that application running. For a resumable fresh run, set `BENCHMARK_KEEP_CONTAINERS=true`, interrupt it, then use the printed unique project and run IDs:
+Every wrapper run is labelled `attached-container`: the application existed beforehand, so its cgroup lifetime peak may include earlier work and is not independent fresh-application evidence. Use the application memory acceptance harness for fresh-container measurements. For a resumable run, select its benchmark project and set `BENCHMARK_KEEP_CONTAINERS=true` on the initial invocation, interrupt it, then use the printed project and run IDs:
 
 ```sh
-BENCHMARK_COMPOSE_PROJECT=<benchmark-owned-project> bash app/scripts/benchmark/verify-wsl.sh attached resume --run <interrupted-id>
-BENCHMARK_COMPOSE_PROJECT=<benchmark-owned-project> bash app/scripts/benchmark/verify-wsl.sh cleanup
+BENCHMARK_KEEP_CONTAINERS=true BENCHMARK_COMPOSE_PROJECT=<benchmark-owned-project> bash bench/scripts/benchmark/verify-wsl.sh run --profile validation --cases 2000
+BENCHMARK_COMPOSE_PROJECT=<benchmark-owned-project> bash bench/scripts/benchmark/verify-wsl.sh attached resume --run <interrupted-id>
+BENCHMARK_COMPOSE_PROJECT=<benchmark-owned-project> bash bench/scripts/benchmark/verify-wsl.sh cleanup
 ```
 
-Use the `cleanup` command only with a benchmark-owned project printed by the wrapper. `missing-accounting` and `target-failure` commands exercise the inconclusive-accounting and fatal-target paths deliberately; neither is presented as a passing workload.
+Use `cleanup` only with a benchmark-owned project. Adding `BENCHMARK_DELETE_VOLUMES=true` deliberately deletes that project's benchmark volume only. `missing-accounting` exercises the inconclusive verdict. `target-failure` uses the unreachable `http://127.0.0.1:1` target and returns the expected nonzero workload status without killing, restarting, or repairing the application; it is not a passing workload.
 
 Measured on 2026-12-03, mixed run `53167af5-025f-45f5-b2c5-0ffc68e25c57` completed with 2,000 requested = 1,735 executed + 265 real-scan-limit skips, 2,000 correct outcomes, zero unexpected failures, two jobs (one Finished and one expected CLONE_FAILED), and empty `/tmp/code-guardian`. The retained run under `tmp/benchmark-evidence/benchmark-20261203102541-5143/` is authoritative: kernel peak was 144,568,320 bytes, effective limit 199,999,488 bytes, headroom 55,431,168 bytes, and Docker reported healthy/non-OOM.
 
@@ -282,7 +354,7 @@ Latency count, minimum, maximum, and mean are exact. The bounded 64-bucket base-
 
 Memory fields distinguish sampled service/Git/Trivy RSS and cgroup-current maxima from the cgroup v2 `memory.peak` or v1 `memory.max_usage_in_bytes` kernel lifetime peak. `effectiveLimitBytes` and `headroomBytes` refer to that kernel peak. Fresh-container, attached-container, and process-only scopes are not silently interchangeable; comparisons label differing container/scope evidence. Missing accounting or sampler failure makes the memory verdict `inconclusive`; no memory-compliance claim is made. A kernel peak above the effective limit produces `limit-exceeded`, a failed workload exit, and an explicit caveat. The sampler's own overhead belongs to the application container scope.
 
-The benchmark database grows with cases and samples. Set `--max-db-size`, export needed evidence, and remove only `app/data/code-guardian-benchmark.db` (plus its SQLite `-wal`/`-shm` files) after stopping benchmark processes to discard all benchmark history. Never delete `code-guardian.db` as benchmark cleanup. Scan workspaces remain governed by the production pipeline's success/failure cleanup; benchmark case details say `not-observable` when the public API cannot prove filesystem cleanup.
+The local benchmark database grows with cases and samples. Set `--max-db-size`, export needed evidence, and remove only `bench/data/code-guardian-benchmark.db` (plus its SQLite `-wal`/`-shm` files) after stopping local benchmark processes to discard all local benchmark history. Never delete `code-guardian.db` as benchmark cleanup. Scan workspaces remain governed by the production pipeline's success/failure cleanup; benchmark case details say `not-observable` when the public API cannot prove filesystem cleanup.
 
 Before migrations or run creation, the harness checks free space for the remaining bytes up to `--max-db-size` (or `BENCHMARK_MAX_DATABASE_BYTES` for the migration wrapper). The WSL launcher independently requires `BENCHMARK_MINIMUM_FREE_BYTES` (default 1 GiB) before creating evidence or containers. Low space returns a diagnostic `storage-limit`/preflight failure instead of an unhandled write crash; SQLite `ENOSPC`/`SQLITE_FULL` during execution also stops new work through the transactional storage-limit path.
 
@@ -291,12 +363,12 @@ Troubleshooting:
 - `CompletedWithFailures`: inspect failure classes and per-case rows before comparing performance; external GitHub/DNS failures are infrastructure evidence, not scanner throughput.
 - `timeout-scan`: increase the finite `--scan-timeout` only for expected scanner duration; do not retry real scans aggressively.
 - `Interrupted` after a disk stop: export/delete old benchmark data or raise a deliberate storage ceiling before resume.
-- `inconclusive` memory: verify the sampler JSONL path on the shared volume and readable cgroup peak/current files rather than substituting final Node RSS.
-- Target refused or OOM-killed: retain the failed summary and Docker exit/OOM evidence, restore the target explicitly, and start a fresh independent run.
+- `inconclusive` memory: verify host `samples.jsonl`, its complete-line drain output, the read-only `/evidence` mount, and readable cgroup peak/current files rather than substituting final Node RSS.
+- Target refused or OOM-killed: retain the failed summary and Docker exit/OOM evidence, restore the existing target explicitly, and start a new bounded run; the benchmark never repairs the application itself.
 
 ## Automated tests
 
-Run the complete routine suite, strict test type-checking, or per-file TypeScript source coverage from `app/` with:
+Run the application routine suite, strict test type-checking, or per-file TypeScript source coverage from `app/` with:
 
 ```sh
 cd app
@@ -305,7 +377,15 @@ npm run test:typecheck
 npm run test:coverage
 ```
 
-`npm test` includes test type-checking. The tests use Node.js built-in test and coverage support with the existing `tsx` and TypeScript tooling; no additional test dependency is required. The explicit `app/test/index.ts` entry point is cross-platform, and `app/tsconfig.test.json` checks `app/src/` and `app/test/` without emitting test files into `app/dist/`.
+Run the independent benchmark suite and strict type-checking from `bench/` with:
+
+```sh
+cd bench
+npm test
+npm run test:typecheck
+```
+
+Each `npm test` includes that package's test type-checking. The tests use Node.js built-in test support with the existing `tsx` and TypeScript tooling; no additional test dependency is required. The explicit `app/test/index.ts` and `bench/test/index.ts` entry points are cross-platform, and each package's `tsconfig.test.json` checks only its own sources and tests without emitting test files.
 
 Unit and component tests use typed mocks or fakes only at external boundaries such as processes, clocks, network, persistence, and workspace ports. They also exercise the real streaming parser, Fastify injection, and disposable SQLite databases built with the committed migrations. Routine tests do not open network ports, invoke real Git or Trivy processes, or read or modify the configured application database. Temporary fixtures and workspaces are removed after each run.
 

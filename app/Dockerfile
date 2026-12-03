@@ -36,11 +36,9 @@ RUN mkdir -p /app/data /home/node/.cache/trivy \
 COPY tsconfig.json ./
 COPY src ./src
 COPY scripts ./scripts
-COPY benchmark ./benchmark
-RUN npm run benchmark:generate \
-    && npm run build \
-    && mkdir -p /app/data \
-    && chown -R node:node /app/data
+RUN npm run build \
+    && mkdir -p /app/data /workspace \
+    && chown -R node:node /app/data /workspace
 
 ENV NODE_ENV=production
 USER node

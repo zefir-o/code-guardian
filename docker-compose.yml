@@ -15,12 +15,14 @@ services:
       TRIVY_SKIP_JAVA_DB_UPDATE: "true"
       NODE_OPTIONS: "--max-old-space-size=64"
       LOG_LEVEL: ${LOG_LEVEL:-info}
+      TMPDIR: /workspace
     mem_limit: 200000000
     memswap_limit: 200000000
     ports:
       - "${APP_PORT:-3000}:3000"
     volumes:
-      - app-data:/app/data
+      - ${APP_DATA_SOURCE:-app-data}:/app/data
+      - ${APP_WORKSPACE_SOURCE:-app-workspace}:/workspace
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/health"]
       interval: 5s
@@ -32,33 +34,10 @@ services:
     extends:
       service: app
     profiles: ["verification"]
+    volumes: !override
+      - ${APP_DATA_SOURCE:-app-data}:/app/data
     tmpfs:
-      - /tmp:rw,size=1048576
-
-  benchmark:
-    build:
-      context: ./app
-      dockerfile: Dockerfile
-    image: code-guardian:node24.14.1-trivy0.77.0
-    profiles: ["benchmark"]
-    user: node
-    environment:
-      BENCHMARK_TARGET: http://app:3000
-      BENCHMARK_DATABASE_URL: file:/app/data/code-guardian-benchmark.db
-      BENCHMARK_CONFIGURED_MEMORY_BYTES: "200000000"
-      BENCHMARK_API_TOKEN: ${BENCHMARK_API_TOKEN:-}
-      BENCHMARK_CODE_IDENTITY: ${BENCHMARK_CODE_IDENTITY:-unknown}
-      BENCHMARK_IMAGE_IDENTITY: code-guardian:node24.14.1-trivy0.77.0
-      NODE_OPTIONS: "--max-old-space-size=128"
-    mem_limit: 536870912
-    memswap_limit: 536870912
-    volumes:
-      - app-data:/app/data
-    depends_on:
-      app:
-        condition: service_healthy
-    entrypoint: ["bash", "/app/scripts/benchmark-container.sh"]
-    command: ["--profile", "validation", "--cases", "10", "--max-duration", "2m"]
+      - /workspace:rw,size=1048576,mode=1777
 
   trivy-server:
     image: aquasec/trivy:0.77.0
@@ -69,6 +48,11 @@ services:
     volumes:
       - trivy-cache:/root/.cache/trivy
 
+networks:
+  default:
+    name: ${APP_NETWORK:-code-guardian}
+
 volumes:
   app-data:
+  app-workspace:
   trivy-cache:

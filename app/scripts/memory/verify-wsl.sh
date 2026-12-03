@@ -17,10 +17,14 @@ run_workload() {
   local name="code-guardian-memory-${mode}"
   local service="${COMPOSE_SERVICE:-app}"
   local result_container_path="${RESULT_CONTAINER_PATH:-/tmp/code-guardian-memory-evidence.json}"
+  local workspace_mount=(--volume /workspace)
+  if [[ "$service" == "disk-full" ]]; then
+    workspace_mount=()
+  fi
   remove_container "$name"
   rm -f "$evidence_dir/$mode.json"
   set +e
-  COMPOSE_PROFILES="${COMPOSE_PROFILES:-}" IMAGE_REF="$image" docker compose run --name "$name" --no-deps --volume /app/data \
+  COMPOSE_PROFILES="${COMPOSE_PROFILES:-}" IMAGE_REF="$image" docker compose run --name "$name" --no-deps --volume /app/data "${workspace_mount[@]}" \
     --entrypoint bash -e MEMORY_MODE="$mode" -e IMAGE_REF="$image" -e MEMORY_RESULT_PATH="$result_container_path" \
     -e TRIVY_MODE="${TRIVY_MODE:-local}" -e TRIVY_SERVERS="${TRIVY_SERVERS:-}" \
     "$service" /app/scripts/memory/container-runner.sh "$@"
@@ -69,7 +73,7 @@ case "${1:-}" in
     name=code-guardian-memory-missing-accounting
     remove_container "$name"
     set +e
-    docker compose run --name "$name" --no-deps --volume /app/data --entrypoint bash \
+    docker compose run --name "$name" --no-deps --volume /app/data --volume /workspace --entrypoint bash \
       -e MEMORY_MODE=missing-accounting -e CGROUP_ROOT=/nonexistent \
       app /app/scripts/memory/container-runner.sh true
     status=$?
@@ -84,7 +88,7 @@ case "${1:-}" in
     name=code-guardian-memory-negative-control
     remove_container "$name"
     set +e
-    docker compose run --name "$name" --no-deps --volume /app/data \
+    docker compose run --name "$name" --no-deps --volume /app/data --volume /workspace \
       --entrypoint node -e NODE_OPTIONS=--max-old-space-size=512 app -e '
         const buffers = [];
         for (;;) {

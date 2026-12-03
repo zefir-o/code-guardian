@@ -1,0 +1,9 @@
+node_modules
+dist
+data
+generated
+test
+coverage
+tsconfig.test.json
+*.log
+.env

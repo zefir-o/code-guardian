@@ -75,7 +75,7 @@ FAILURE_LOG="$log" EXPECTED_CODE="$expected_code" node -e '
   if (process.env.EXPECTED_CODE === "SCAN_FAILED" && !entries.some((entry) => entry.msg === "workspace cleanup completed")) {
     throw new Error("scanner failure workspace was not cleaned");
   }
-  const workspace = "/tmp/code-guardian";
+  const workspace = "/workspace/code-guardian";
   if (fs.existsSync(workspace) && fs.readdirSync(workspace).length !== 0) throw new Error("failure workspace remains");
 '
-rm -rf "$work" /tmp/code-guardian
+rm -rf "$work" /workspace/code-guardian

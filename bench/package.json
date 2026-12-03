@@ -1,0 +1,30 @@
+{
+  "name": "code-guardian-benchmark",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20 <25"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "postinstall": "npm run benchmark:generate",
+    "benchmark:generate": "tsx scripts/benchmark-prisma.ts generate",
+    "benchmark:deploy": "tsx scripts/benchmark-prisma.ts migrate deploy",
+    "bench": "tsx scripts/benchmark.ts",
+    "bench:report": "tsx scripts/benchmark.ts report",
+    "bench:compare": "tsx scripts/benchmark.ts compare",
+    "bench:resume": "tsx scripts/benchmark.ts resume",
+    "test": "npm run test:typecheck && npm run build && tsx --test --test-concurrency=1 test/index.ts",
+    "test:typecheck": "tsc -p tsconfig.test.json"
+  },
+  "dependencies": {
+    "@prisma/client": "6.19.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.25",
+    "prisma": "6.19.0",
+    "tsx": "^4.21.0",
+    "typescript": "^5.9.3"
+  }
+}
