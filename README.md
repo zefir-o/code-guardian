@@ -36,7 +36,7 @@ npm run dev
 
 ## Optional scan frontend
 
-The small React interface in `front/` submits repository URLs, polls every two seconds, and displays critical vulnerabilities. Start the application first using the commands above, then open another terminal and run:
+The small React interface in `front/` submits repository URLs, polls every two seconds, and displays critical vulnerabilities in 200-finding pages with **Show more**. It validates API responses and retries network errors, HTTP 5xx, and HTTP 404 up to three times with 2, 4, and 8-second backoff. Start the application first using the commands above, then open another terminal and run:
 
 ```sh
 cd front
@@ -219,6 +219,15 @@ The status is exactly one of `Queued`, `Scanning`, `Finished`, or `Failed`. Fail
 
 The failure codes are `CLONE_TIMEOUT`, `CLONE_SIZE_EXCEEDED`, `CLONE_FAILED`, `SCAN_TIMEOUT`, `SCAN_FAILED`, `REPORT_PROCESSING_FAILED`, `DISK_FULL`, `WORKSPACE_PREPARATION_FAILED`, `WORKSPACE_CLEANUP_FAILED`, `SCAN_ABORTED`, `SERVICE_RESTARTED`, and `SELF_TEST_FAILED`. Non-failed results omit both failure fields. Finished results include `criticalVulnerabilities`; every finding has `VulnerabilityID`, `PkgName`, `InstalledVersion`, `FixedVersion`, `Title`, and `Severity`.
 
+Without query parameters, the status endpoint preserves its complete streamed response. To retrieve one bounded finished-finding page instead, supply `limit` (1–500, default 500), `cursor` (a previous page's `nextCursor`), or both:
+
+```sh
+curl 'http://localhost:3000/api/scan/<uuid>?limit=200'
+curl 'http://localhost:3000/api/scan/<uuid>?limit=200&cursor=<nextCursor>'
+```
+
+A paged `Finished` response has the same `scanId`, `status`, and `criticalVulnerabilities` fields, plus `nextCursor` when another page is available. Invalid pagination values return HTTP 400. This additive extension goes beyond the original brief; existing clients that omit both parameters are unchanged.
+
 Other endpoints:
 
 - `GET /health`: process liveness; always public.
@@ -266,7 +275,7 @@ Each job uses `os.tmpdir()/code-guardian/<scanId>/`. The pipeline checks free di
 
 The report reader composes `stream-json`'s parser, `pick` with an exact `Results.<index>.Vulnerabilities.<index>` path filter, and `streamValues`. Node's stream pipeline supplies backpressure and cleans up on malformed input or early consumer exit. The application report service performs domain filtering for `Severity === "CRITICAL"` and writes batches of 500. Malformed CRITICAL records are skipped rather than failing the job; the `report parsing completed` log includes `skippedMalformedCritical` alongside `stored`. Invalid JSON and reader/storage failures still fail the scan. The pipeline never calls `fs.readFile` or `JSON.parse` on report content.
 
-Status polls read only job metadata. Finished responses retrieve findings in stable cursor pages of 500 and stream the existing full `criticalVulnerabilities` JSON array incrementally, without creating an all-findings array in the service or Fastify. A storage failure after streaming starts aborts the response; clients must reject truncated JSON rather than accepting partial findings.
+Status polls read only job metadata. Unparameterized finished responses retrieve findings in stable cursor pages of 500 and stream the existing full `criticalVulnerabilities` JSON array incrementally, without creating an all-findings array in the service or Fastify. Requests with `limit` or `cursor` return one bounded array page instead. A storage failure after full-response streaming starts aborts the response; clients must reject truncated JSON rather than accepting partial findings.
 
 The `jobs` table is the durable queue. Startup marks stale `Scanning` jobs `Failed` with `service restarted`; unfinished `Queued` jobs remain claimable. Every state transition is appended to `job_events`. SIGTERM and SIGINT stop new work, cleanly fail active subprocess work, preserve queued jobs, close HTTP, and disconnect the database. On Windows, operating-system process termination does not deliver Node signal handlers in the same way as Unix; use the service manager's graceful-stop integration when deploying there.
 
@@ -499,4 +508,4 @@ trivy fs .
 
 ## Operational limits and future work
 
-This deliverable is a single-instance service. SQLite write locking and its claim semantics are not intended for multiple replicas; use PostgreSQL with database row locking before scaling horizontally. Public result pagination, React, GraphQL, and per-scan container sandboxing are future work. The root Compose runtime already enforces whole-container memory limits as documented above. Finished responses use internal cursor pages for bounded memory without changing the public API. For production hardening, run as an unprivileged user with a read-only root filesystem and consider gVisor or seccomp for scanner isolation.
+This deliverable is a single-instance service. SQLite write locking and its claim semantics are not intended for multiple replicas; use PostgreSQL with database row locking before scaling horizontally. GraphQL, production frontend hosting, and per-scan container sandboxing are future work. The root Compose runtime already enforces whole-container memory limits as documented above. Finished responses use internal cursor pages for bounded memory, with optional public cursor pagination for clients that need bounded downloads. The optional frontend still runs through Vite's development server rather than a production web server. For production hardening, run as an unprivileged user with a read-only root filesystem and consider gVisor or seccomp for scanner isolation.

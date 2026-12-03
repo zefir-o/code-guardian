@@ -12,7 +12,7 @@ The assignment's target repository is a GitHub fork of **OWASP NodeGoat**. The s
 2. Memory efficiency under the streaming constraint (pass/fail for the assignment).
 3. Robust error handling, type safety, and observability.
 
-**Current implementation status:** the core backend is implemented in strict ESM TypeScript with Fastify, Prisma/SQLite, Trivy local and server modes, a bounded worker pool, streaming CRITICAL-only report processing, durable job events, restart recovery, structured logging, graceful shutdown, and a 500 MiB+ fixture self-test. A separate operational benchmark harness provides seeded mixed-input, capped real-scan, load, soak, resume, resource-sampling, durable history, and reporting workflows without changing the production API. `README.md`, the npm lockfile, committed Prisma migrations, an application-local Dockerfile, root Compose runtime, WSL cgroup memory-verification harnesses, and a persistent unit/component/memory test suite are present.
+**Current implementation status:** the core backend is implemented in strict ESM TypeScript with Fastify, Prisma/SQLite, Trivy local and server modes, a bounded worker pool, streaming CRITICAL-only report processing, durable job events, restart recovery, structured logging, graceful shutdown, and a 500 MiB+ fixture self-test. An optional React frontend provides validated API handling, bounded polling recovery, and cursor-paged result display. A separate operational benchmark harness provides seeded mixed-input, capped real-scan, load, soak, resume, resource-sampling, durable history, and reporting workflows without changing the production API. `README.md`, the npm lockfile, committed Prisma migrations, an application-local Dockerfile, root Compose runtime, WSL cgroup memory-verification harnesses, and a persistent unit/component/memory test suite are present.
 
 The authoritative assignment details are in `docs/Backend - Gadi .pdf`.
 
@@ -84,7 +84,7 @@ Optional extensions in the brief are:
 - A **GraphQL** API instead of REST, with a scan shape containing `id`, `status`, and `criticalVulnerabilities`.
 - A `docker-compose.yml` with the application service limited to `mem_limit: 200m` to exercise the streaming implementation.
 
-React and GraphQL remain bonuses, not current components. The Compose memory-limit bonus is implemented with a configured `mem_limit: 200000000` and matching swap limit. The REST endpoints above are the baseline contract; GraphQL is an optional alternative rather than an additional implemented API.
+React is implemented as an optional bonus component; GraphQL remains unimplemented. The Compose memory-limit bonus is implemented with a configured `mem_limit: 200000000` and matching swap limit. The REST endpoints above are the baseline contract; GraphQL is an optional alternative rather than an additional implemented API.
 
 ## Build and run
 
@@ -128,7 +128,7 @@ The implementation uses Node.js 20+ ESM, TypeScript `strict` with `noUncheckedIn
 - Preserve controller/service/worker separation. Workers coordinate use cases and ports without Trivy-specific scheduling; business policy belongs in domain/service code.
 - Keep `JobStore`, `FindingStore`, and `AuditTrail` cohesive and use `ScanUnitOfWork` for atomic job-state/audit transitions.
 - Use TypeScript interfaces for API and vulnerability data and avoid `any`.
-- Keep memory use bounded by streaming Trivy output; never load or parse the complete report at once. Status polls read metadata only, finished findings use cursor pages and incremental JSON output, and the self-test compares counts without loading findings. Bound HTTP admission to 1,024 sockets, bound metadata/finding reads with `API_CONCURRENCY`, and persist submissions in serial batches of at most 100 jobs and audit events.
+- Keep memory use bounded by streaming Trivy output; never load or parse the complete report at once. Status polls read metadata only. Unparameterized finished responses use cursor pages and incremental JSON output; optional `limit`/`cursor` requests return one bounded page. The self-test compares counts without loading findings. Bound HTTP admission to 1,024 sockets, bound metadata/finding reads with `API_CONCURRENCY`, and persist submissions in serial batches of at most 100 jobs and audit events.
 - Keep the asynchronous API contract and exact status values stable.
 - Make temporary-repository and report-file cleanup reliable, including when processing fails.
 - Surface scanner and filesystem failures as failed jobs rather than leaving jobs indefinitely queued or scanning.
@@ -151,7 +151,7 @@ The README-documented 525 MiB fixture self-test and WSL behavioral checks remain
 
 Benchmark acceptance starts the app independently, then uses `bash bench/scripts/benchmark/verify-wsl.sh smoke` plus explicit mixed, capped real-scan, load, and soak commands from `README.md`. The generator runs outside the application's cgroup in `docker-compose.benchmark.yml` with its own `benchmark-data` volume. The wrapper requires an existing ready target, streams the compiled sampler through exec stdin/stdout into host evidence, mounts that evidence read-only, drains samples before reporting, and restricts cleanup to the benchmark Compose project while checking application identity/database state. All such measurements are attached-container and non-independent. Missing accounting is inconclusive, the unreachable-target failure is not a passing workload, and the eight-hour profile is routinely verified with fake-clock cycles plus a short real duration-bounded run rather than an unattended overnight claim.
 
-For the optional React client, verify submission, two-second polling, and result display after `Finished`. Passing a small-report test alone is not evidence that the out-of-memory requirement is satisfied.
+From `front/`, run the Vitest/Testing Library suite with `npm test` and the strict TypeScript/production build with `npm run build`. Verify submission, two-second polling, bounded retry, cursor page loading, and result display after `Finished`. Passing a small-report test alone is not evidence that the out-of-memory requirement is satisfied.
 
 ## Security considerations
 

@@ -1,7 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { Readable } from "node:stream";
 import { InvalidRepositoryUrlError } from "../service/errors.js";
-import type { FinishedScanResult, ScanService } from "../service/scan-service.js";
+import type { FinishedScanPageResult, FinishedScanResult, ScanService } from "../service/scan-service.js";
 
 interface SubmitBody {
   repositoryUrl: string;
@@ -9,6 +9,11 @@ interface SubmitBody {
 
 interface ScanParams {
   scanId: string;
+}
+
+interface ScanQuery {
+  limit?: string;
+  cursor?: string;
 }
 
 function finishedResponse(app: FastifyInstance, scan: FinishedScanResult): Readable {
@@ -30,6 +35,12 @@ function finishedResponse(app: FastifyInstance, scan: FinishedScanResult): Reada
     yield "]}";
   }
   return Readable.from(chunks());
+}
+
+function isStreamedFinishedScan(
+  scan: FinishedScanResult | FinishedScanPageResult,
+): scan is FinishedScanResult {
+  return !Array.isArray(scan.criticalVulnerabilities);
 }
 
 export function registerScanController(app: FastifyInstance, service: ScanService): void {
@@ -58,7 +69,7 @@ export function registerScanController(app: FastifyInstance, service: ScanServic
     },
   );
 
-  app.get<{ Params: ScanParams }>(
+  app.get<{ Params: ScanParams; Querystring: ScanQuery }>(
     "/api/scan/:scanId",
     {
       schema: {
@@ -67,12 +78,31 @@ export function registerScanController(app: FastifyInstance, service: ScanServic
           required: ["scanId"],
           properties: { scanId: { type: "string", minLength: 1, maxLength: 100 } },
         },
+        querystring: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            limit: { type: "string", pattern: "^[0-9]+$", maxLength: 16 },
+            cursor: { type: "string", pattern: "^[0-9]+$", maxLength: 16 },
+          },
+        },
       },
     },
     async (request, reply) => {
-      const scan = await service.getScan(request.params.scanId);
+      const limit = request.query.limit === undefined ? undefined : Number(request.query.limit);
+      const cursor = request.query.cursor === undefined ? undefined : Number(request.query.cursor);
+      if (
+        (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1 || limit > 500)) ||
+        (cursor !== undefined && (!Number.isSafeInteger(cursor) || cursor < 1))
+      ) {
+        return reply.code(400).send({ error: "invalid finding pagination" });
+      }
+      const page = limit === undefined && cursor === undefined
+        ? undefined
+        : { ...(limit !== undefined ? { limit } : {}), ...(cursor !== undefined ? { cursor: String(cursor) } : {}) };
+      const scan = await service.getScan(request.params.scanId, page);
       if (!scan) return reply.code(404).send({ error: "scan not found" });
-      if (scan.status === "Finished") {
+      if (scan.status === "Finished" && isStreamedFinishedScan(scan)) {
         return reply.type("application/json; charset=utf-8").send(finishedResponse(app, scan));
       }
       return reply.send(scan);

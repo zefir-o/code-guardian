@@ -191,6 +191,16 @@ h2 {
   font-size: 1.05rem;
 }
 
+.show-more {
+  margin-top: 16px;
+  padding: 10px 18px;
+  color: #20603e;
+  font-weight: 700;
+  background: #ffffff;
+  border: 1px solid #20603e;
+  border-radius: 8px;
+}
+
 .empty-results {
   margin: 0;
   padding: 20px;

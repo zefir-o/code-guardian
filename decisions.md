@@ -7,11 +7,11 @@ brief required versus what we decided.
 
 ## Scope
 
-- **Ship:** core REST backend only (scan submission, status polling, streaming
+- **Ship:** the core REST backend (scan submission, status polling, streaming
   pipeline, cleanup, error handling).
-- **Also ship:** the Docker Compose constrained-memory runtime and its WSL
-  acceptance harness (Bonus C).
-- **Out of scope:** React frontend (Bonus A) and GraphQL (Bonus B — noted below).
+- **Also ship:** the optional React frontend (Bonus A), the Docker Compose
+  constrained-memory runtime, and its WSL acceptance harness (Bonus C).
+- **Out of scope:** GraphQL (Bonus B — noted below).
 - The brief leaves "store" undefined and never asks for durability; we
   deliberately exceed it with a real database (see Persistence) because the
   target is a production-shaped service, while keeping the graded core
@@ -25,10 +25,17 @@ brief required versus what we decided.
   Never blocks on cloning or scanning.
 - `GET /api/scan/:scanId` — unknown ID → **404** `{ "error": "..." }`.
   Status is exactly one of `Queued`, `Scanning`, `Finished`, `Failed`.
-  `Failed` jobs carry an `error` message field. `Finished` jobs carry the full
-  list of critical vulnerabilities using Trivy's own field names
-  (`VulnerabilityID`, `PkgName`, `InstalledVersion`, `FixedVersion`, `Title`,
-  `Severity`). Pagination of that list is documented as future work.
+  `Failed` jobs carry an `error` message field. By default, `Finished` jobs
+  carry the full list of critical vulnerabilities using Trivy's own field
+  names (`VulnerabilityID`, `PkgName`, `InstalledVersion`, `FixedVersion`,
+  `Title`, `Severity`).
+- **Extension beyond the brief:** the same status endpoint accepts optional
+  `limit` and `cursor` query parameters. Supplying either selects a bounded
+  finished-finding page with an optional `nextCursor`; omitting both preserves
+  the complete streamed response and its existing shape. `limit` defaults to
+  500 and accepts 1–500, while `cursor` is a positive safe integer. This
+  additive extension lets the optional frontend avoid downloading and parsing
+  an unbounded result without breaking the assignment's original API clients.
 - Cloning is folded into `Scanning` — the brief defines no separate state.
 - `GET /health`, `GET /ready` for 24/7 operation.
 - **Auth:** optional bearer token via `API_TOKEN` env var; when set, all
@@ -70,8 +77,10 @@ them; they are no longer accepted implementation behavior.
   every poll, and the self-test loaded all findings to count them. Now
   `JobStore` reads only metadata, `FindingStore` reads stable cursor pages of
   500, Fastify streams the unchanged full-list JSON representation with
-  backpressure, and the self-test uses `FindingStore.count()`. Public API
-  pagination remains unnecessary for this internal memory boundary.
+  backpressure, and the self-test uses `FindingStore.count()`. The optional
+  public cursor extension reuses that internal boundary so browsers can avoid
+  materializing the complete result; existing unparameterized clients retain
+  the full streamed representation.
 - **Incomplete layer APIs and infrastructure isolation.** Filesystem,
   streaming, scanner availability, audit, logging, and web lifecycle now have
   application-owned contracts. Repository and CRITICAL policies live in the
@@ -223,9 +232,10 @@ them; they are no longer accepted implementation behavior.
   bounded 500-item batches. Malformed CRITICAL records are skipped and counted
   as `skippedMalformedCritical` in the completion log; malformed JSON and
   reader/storage failures remain fatal to the scan. Status polls load metadata
-  only; finished results use 500-row cursor pages and incremental Fastify JSON
-  output. If a storage read fails after response streaming begins, the response
-  is aborted rather than presented as a complete result.
+  only. Unparameterized finished responses use 500-row cursor pages and
+  incremental Fastify JSON output; opt-in paginated responses return one bounded
+  page and its next cursor. If a storage read fails after full-response
+  streaming begins, the response is aborted rather than presented as complete.
 - Each scan gets a workspace `os.tmpdir()/code-guardian/<scanId>/`; clone and
   JSON report live there and are deleted in a `finally` block on **every**
   outcome — success, Trivy failure, clone failure, disk-full, parse error.

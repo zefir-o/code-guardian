@@ -6,7 +6,7 @@ import { buildHttpServer, HTTP_MAX_CONNECTIONS } from "../../src/controller/http
 import type { FastifyInstance } from "fastify";
 import { InvalidRepositoryUrlError } from "../../src/service/errors.js";
 import type { ReadinessService } from "../../src/service/readiness-service.js";
-import type { ScanResult, ScanService } from "../../src/service/scan-service.js";
+import type { ScanPageOptions, ScanResult, ScanService } from "../../src/service/scan-service.js";
 import { createFinding } from "../helpers/factories.js";
 
 interface HttpOverrides {
@@ -22,8 +22,8 @@ async function httpServer(t: TestContext, overrides: HttpOverrides = {}): Promis
       if (overrides.submitScan) return overrides.submitScan(repositoryUrl);
       throw new Error("unexpected submit");
     },
-    async getScan(scanId: string): Promise<ScanResult | undefined> {
-      if (overrides.getScan) return overrides.getScan(scanId);
+    async getScan(scanId: string, page?: ScanPageOptions): Promise<ScanResult | undefined> {
+      if (overrides.getScan) return overrides.getScan(scanId, page);
       throw new Error("unexpected status query");
     },
   } as unknown as ScanService;
@@ -159,6 +159,53 @@ test("streams empty and multi-page finished findings as complete JSON", async (t
       criticalVulnerabilities: pages.flat(),
     });
   }
+});
+
+test("returns opt-in finding pages and forwards limit and cursor options", async (t) => {
+  const finding = createFinding({ VulnerabilityID: "CVE-1" });
+  const pages: Array<ScanPageOptions | undefined> = [];
+  const app = await httpServer(t, {
+    async getScan(_scanId, page) {
+      pages.push(page);
+      return {
+        scanId: "finished",
+        status: "Finished",
+        criticalVulnerabilities: [finding],
+        nextCursor: "41",
+      };
+    },
+  });
+
+  for (const query of ["limit=1", "cursor=40"]) {
+    const response = await app.inject({ method: "GET", url: `/api/scan/finished?${query}` });
+    assert.equal(response.statusCode, 200, response.body);
+    assert.deepEqual(response.json(), {
+      scanId: "finished",
+      status: "Finished",
+      criticalVulnerabilities: [finding],
+      nextCursor: "41",
+    });
+  }
+  assert.deepEqual(pages, [{ limit: 1 }, { cursor: "40" }]);
+});
+
+test("rejects invalid pagination queries before calling the service", async (t) => {
+  let queries = 0;
+  const app = await httpServer(t, { async getScan() { queries += 1; return undefined; } });
+  for (const query of [
+    "limit=0",
+    "limit=501",
+    "limit=1.5",
+    "cursor=0",
+    "cursor=-1",
+    "cursor=1.5",
+    "cursor=9007199254740992",
+    "unknown=value",
+  ]) {
+    const response = await app.inject({ method: "GET", url: `/api/scan/finished?${query}` });
+    assert.equal(response.statusCode, 400, query);
+  }
+  assert.equal(queries, 0);
 });
 
 test("does not present a mid-stream storage failure as complete JSON", async (t) => {

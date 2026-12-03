@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi, type Mock } from "vitest";
 import App from "../src/App";
+import type { CriticalVulnerability } from "../src/api";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -14,6 +15,26 @@ function mockFetch(...responses: Response[]): Mock<typeof fetch> {
   for (const response of responses) fetchMock.mockResolvedValueOnce(response);
   vi.stubGlobal("fetch", fetchMock);
   return fetchMock;
+}
+
+function finding(id: string): CriticalVulnerability {
+  return {
+    VulnerabilityID: id,
+    PkgName: `package-${id}`,
+    InstalledVersion: "1.0.0",
+    FixedVersion: "1.0.1",
+    Title: `Issue ${id}`,
+    Severity: "CRITICAL",
+  };
+}
+
+function finished(criticalVulnerabilities: CriticalVulnerability[], nextCursor?: string) {
+  return jsonResponse({
+    scanId: "scan-1",
+    status: "Finished",
+    criticalVulnerabilities,
+    ...(nextCursor ? { nextCursor } : {}),
+  });
 }
 
 function submitRepository(repositoryUrl = " https://github.com/owner/repository "): void {
@@ -59,36 +80,21 @@ describe("App", () => {
 
     await advanceTime(1);
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(fetchMock).toHaveBeenNthCalledWith(2, "/api/scan/scan-1", expect.objectContaining({ signal: expect.anything() }));
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      "/api/scan/scan-1?limit=200",
+      expect.objectContaining({ signal: expect.anything() }),
+    );
     expect(screen.getByText("Scanning")).toBeInTheDocument();
   });
 
-  it("renders every critical vulnerability and stops polling after Finished", async () => {
+  it("renders every loaded critical vulnerability and stops polling after Finished", async () => {
     vi.useFakeTimers();
+    const first = finding("CVE-2026-0001");
+    const second = { ...finding("CVE-2026-0002"), FixedVersion: null, Title: null };
     const fetchMock = mockFetch(
       jsonResponse({ scanId: "scan-1", status: "Queued" }),
-      jsonResponse({
-        scanId: "scan-1",
-        status: "Finished",
-        criticalVulnerabilities: [
-          {
-            VulnerabilityID: "CVE-2026-0001",
-            PkgName: "first-package",
-            InstalledVersion: "1.0.0",
-            FixedVersion: "1.0.1",
-            Title: "First critical issue",
-            Severity: "CRITICAL",
-          },
-          {
-            VulnerabilityID: "CVE-2026-0002",
-            PkgName: "second-package",
-            InstalledVersion: "2.0.0",
-            FixedVersion: null,
-            Title: null,
-            Severity: "CRITICAL",
-          },
-        ],
-      }),
+      finished([first, second]),
     );
     render(<App />);
     submitRepository();
@@ -98,16 +104,14 @@ describe("App", () => {
     expect(screen.getByText("Critical vulnerabilities (2)")).toBeInTheDocument();
     for (const value of [
       "CVE-2026-0001",
-      "first-package",
-      "1.0.0",
-      "1.0.1",
-      "First critical issue",
+      "package-CVE-2026-0001",
+      "Issue CVE-2026-0001",
       "CVE-2026-0002",
-      "second-package",
-      "2.0.0",
+      "package-CVE-2026-0002",
     ]) {
       expect(screen.getByText(value)).toBeInTheDocument();
     }
+    expect(screen.getAllByText("1.0.0")).toHaveLength(2);
     expect(screen.getAllByText("CRITICAL")).toHaveLength(2);
     expect(screen.getAllByText("—")).toHaveLength(2);
     expect(screen.getAllByRole("row")).toHaveLength(3);
@@ -116,11 +120,58 @@ describe("App", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  it("loads and appends the next finding page with Show more", async () => {
+    vi.useFakeTimers();
+    const fetchMock = mockFetch(
+      jsonResponse({ scanId: "scan-1", status: "Queued" }),
+      finished([finding("CVE-1")], "41"),
+      finished([finding("CVE-2")]),
+    );
+    render(<App />);
+    submitRepository();
+    await flushRequests();
+    await advanceTime(2000);
+
+    fireEvent.click(screen.getByRole("button", { name: "Show more" }));
+    await flushRequests();
+
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      3,
+      "/api/scan/scan-1?limit=200&cursor=41",
+      expect.objectContaining({ signal: expect.anything() }),
+    );
+    expect(screen.getByText("CVE-1")).toBeInTheDocument();
+    expect(screen.getByText("CVE-2")).toBeInTheDocument();
+    expect(screen.getByText("Critical vulnerabilities (2)")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Show more" })).not.toBeInTheDocument();
+  });
+
+  it("retains loaded findings when a later page fails", async () => {
+    vi.useFakeTimers();
+    const fetchMock = mockFetch(
+      jsonResponse({ scanId: "scan-1", status: "Queued" }),
+      finished([finding("CVE-1")], "41"),
+      jsonResponse({ error: "storage unavailable" }, 503),
+    );
+    render(<App />);
+    submitRepository();
+    await flushRequests();
+    await advanceTime(2000);
+
+    fireEvent.click(screen.getByRole("button", { name: "Show more" }));
+    await flushRequests();
+
+    expect(screen.getByText("CVE-1")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not load more findings: storage unavailable");
+    expect(screen.getByRole("button", { name: "Show more" })).toBeEnabled();
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
   it("shows an empty-results message and stops polling", async () => {
     vi.useFakeTimers();
     const fetchMock = mockFetch(
       jsonResponse({ scanId: "scan-1", status: "Queued" }),
-      jsonResponse({ scanId: "scan-1", status: "Finished", criticalVulnerabilities: [] }),
+      finished([]),
     );
     render(<App />);
     submitRepository();
@@ -160,20 +211,91 @@ describe("App", () => {
     expect(screen.queryByText("Scan status")).not.toBeInTheDocument();
   });
 
-  it("shows status request errors and stops polling", async () => {
+  it("retries a transient failure after two seconds and resumes normal polling", async () => {
     vi.useFakeTimers();
     const fetchMock = vi
       .fn<typeof fetch>()
       .mockResolvedValueOnce(jsonResponse({ scanId: "scan-1", status: "Queued" }))
-      .mockRejectedValueOnce(new Error("Network offline"));
+      .mockRejectedValueOnce(new Error("Network offline"))
+      .mockResolvedValueOnce(jsonResponse({ scanId: "scan-1", status: "Scanning" }))
+      .mockResolvedValueOnce(finished([]));
     vi.stubGlobal("fetch", fetchMock);
     render(<App />);
     submitRepository();
     await flushRequests();
     await advanceTime(2000);
 
-    expect(screen.getByRole("alert")).toHaveTextContent("Status update failed: Network offline");
-    await advanceTime(10000);
+    expect(screen.getByRole("alert")).toHaveTextContent("Status update failed: Network offline Retrying in 2 seconds.");
+    await advanceTime(1999);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await advanceTime(1);
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(screen.getByText("Scanning")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    await advanceTime(2000);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(screen.getByText("Finished")).toBeInTheDocument();
+  });
+
+  it("stops immediately after a non-retryable HTTP error", async () => {
+    vi.useFakeTimers();
+    const fetchMock = mockFetch(
+      jsonResponse({ scanId: "scan-1", status: "Queued" }),
+      jsonResponse({ error: "unauthorized" }, 401),
+    );
+    render(<App />);
+    submitRepository();
+    await flushRequests();
+    await advanceTime(2000);
+
+    expect(screen.getByRole("alert")).toHaveTextContent("Status update failed: unauthorized");
+    await advanceTime(20000);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries 404 responses three times with bounded backoff and then stops", async () => {
+    vi.useFakeTimers();
+    const fetchMock = mockFetch(
+      jsonResponse({ scanId: "scan-1", status: "Queued" }),
+      jsonResponse({ error: "scan not found" }, 404),
+      jsonResponse({ error: "scan not found" }, 404),
+      jsonResponse({ error: "scan not found" }, 404),
+      jsonResponse({ error: "scan not found" }, 404),
+    );
+    render(<App />);
+    submitRepository();
+    await flushRequests();
+
+    await advanceTime(2000);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await advanceTime(2000);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    await advanceTime(4000);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    await advanceTime(8000);
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+    expect(screen.getByRole("alert")).toHaveTextContent("Status update failed: scan not found");
+    expect(screen.getByRole("alert")).not.toHaveTextContent("Retrying");
+
+    await advanceTime(20000);
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+  });
+
+  it("does not retry a malformed successful response", async () => {
+    vi.useFakeTimers();
+    const fetchMock = mockFetch(
+      jsonResponse({ scanId: "scan-1", status: "Queued" }),
+      jsonResponse({ scanId: "scan-1", status: "Unknown" }),
+    );
+    render(<App />);
+    submitRepository();
+    await flushRequests();
+    await advanceTime(2000);
+
+    expect(screen.getByRole("alert")).toHaveTextContent("Status update failed: The server returned an invalid scan response.");
+    await advanceTime(20000);
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
@@ -212,5 +334,28 @@ describe("App", () => {
 
     unmount();
     expect(pollSignal?.aborted).toBe(true);
+  });
+
+  it("aborts an in-flight finding page request when unmounted", async () => {
+    vi.useFakeTimers();
+    let pageSignal: AbortSignal | null | undefined;
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ scanId: "scan-1", status: "Queued" }))
+      .mockResolvedValueOnce(finished([finding("CVE-1")], "41"))
+      .mockImplementation((_input, init) => {
+        pageSignal = init?.signal;
+        return new Promise<Response>(() => {});
+      });
+    vi.stubGlobal("fetch", fetchMock);
+    const { unmount } = render(<App />);
+    submitRepository();
+    await flushRequests();
+    await advanceTime(2000);
+    fireEvent.click(screen.getByRole("button", { name: "Show more" }));
+
+    expect(pageSignal).toBeInstanceOf(AbortSignal);
+    unmount();
+    expect(pageSignal?.aborted).toBe(true);
   });
 });

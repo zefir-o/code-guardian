@@ -13,6 +13,11 @@ export type { ScanSubmission } from "./scan-submission-batcher.js";
 
 const FINDING_PAGE_SIZE = 500;
 
+export interface ScanPageOptions {
+  limit?: number;
+  cursor?: string;
+}
+
 export interface ScanMetadataResult {
   scanId: string;
   status: Exclude<ScanStatus, "Finished">;
@@ -26,7 +31,14 @@ export interface FinishedScanResult {
   criticalVulnerabilities: AsyncIterable<CriticalVulnerability>;
 }
 
-export type ScanResult = ScanMetadataResult | FinishedScanResult;
+export interface FinishedScanPageResult {
+  scanId: string;
+  status: "Finished";
+  criticalVulnerabilities: CriticalVulnerability[];
+  nextCursor?: string;
+}
+
+export type ScanResult = ScanMetadataResult | FinishedScanResult | FinishedScanPageResult;
 
 export class ScanService {
   constructor(
@@ -45,10 +57,21 @@ export class ScanService {
     return this.submissions.submit(validation.repositoryUrl);
   }
 
-  async getScan(scanId: string): Promise<ScanResult | undefined> {
+  async getScan(scanId: string, page?: ScanPageOptions): Promise<ScanResult | undefined> {
     const job = await this.readOperations.run(() => this.jobs.getJob(scanId));
     if (!job) return undefined;
     if (job.status === "Finished") {
+      if (page) {
+        const result = await this.readOperations.run(() =>
+          this.findings.getPage(scanId, page.cursor, page.limit ?? FINDING_PAGE_SIZE),
+        );
+        return {
+          scanId: job.id,
+          status: "Finished",
+          criticalVulnerabilities: result.findings,
+          ...(result.nextCursor ? { nextCursor: result.nextCursor } : {}),
+        };
+      }
       return { scanId: job.id, status: "Finished", criticalVulnerabilities: this.iterateFindings(scanId) };
     }
     return {

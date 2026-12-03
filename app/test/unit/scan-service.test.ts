@@ -125,6 +125,7 @@ test("streams an empty finished page with the production limit", async () => {
   );
   const result = await service.getScan("scan-1");
   assert.ok(result?.status === "Finished");
+  assert.ok(!Array.isArray(result.criticalVulnerabilities));
   assert.equal(calls.length, 0);
   assert.deepEqual(await collect(result.criticalVulnerabilities), []);
   assert.deepEqual(calls, [{ scanId: "scan-1", cursor: undefined, limit: 500 }]);
@@ -150,8 +151,39 @@ test("advances finished finding cursors until the final page", async () => {
   );
   const result = await service.getScan("scan-1");
   assert.ok(result?.status === "Finished");
+  assert.ok(!Array.isArray(result.criticalVulnerabilities));
   assert.deepEqual(await collect(result.criticalVulnerabilities), [first, second]);
   assert.deepEqual(cursors, [undefined, "500", "1000"]);
+});
+
+test("returns one finished page with explicit and default limits", async () => {
+  const finding = createFinding({ VulnerabilityID: "CVE-1" });
+  for (const testCase of [
+    { options: { cursor: "40", limit: 2 }, expectedLimit: 2 },
+    { options: { cursor: "40" }, expectedLimit: 500 },
+  ]) {
+    const service = new ScanService(
+      unusedJobStore({ async getJob() { return createJob({ status: "Finished" }); } }),
+      unusedFindingStore({
+        async getPage(scanId, cursor, limit) {
+          assert.deepEqual({ scanId, cursor, limit }, {
+            scanId: "scan-1",
+            cursor: "40",
+            limit: testCase.expectedLimit,
+          });
+          return { findings: [finding], nextCursor: "41" };
+        },
+      }),
+      unusedUnitOfWork, silentLogger, () => "unused",
+    );
+
+    assert.deepEqual(await service.getScan("scan-1", testCase.options), {
+      scanId: "scan-1",
+      status: "Finished",
+      criticalVulnerabilities: [finding],
+      nextCursor: "41",
+    });
+  }
 });
 
 test("readiness requires accepting work and a healthy database", async () => {
