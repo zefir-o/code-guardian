@@ -191,7 +191,8 @@ h2 {
   font-size: 1.05rem;
 }
 
-.show-more {
+.show-more,
+.retry {
   margin-top: 16px;
   padding: 10px 18px;
   color: #20603e;

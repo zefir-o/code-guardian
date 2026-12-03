@@ -4,7 +4,17 @@ import { ScanStatus } from "./components/ScanStatus";
 import { useScan } from "./useScan";
 
 export default function App() {
-  const { scan, requestError, findingError, submitting, loadingMore, startScan, loadMoreFindings } = useScan();
+  const {
+    scan,
+    requestError,
+    findingError,
+    submitting,
+    loadingMore,
+    canRetry,
+    startScan,
+    retryScan,
+    loadMoreFindings,
+  } = useScan();
 
   return (
     <main className="page-shell">
@@ -16,7 +26,7 @@ export default function App() {
         <ScanForm submitting={submitting} onSubmit={startScan} />
 
         {scan && (
-          <section className="status-panel" aria-live="polite" aria-atomic="true">
+          <section className="status-panel">
             <ScanStatus scan={scan} />
             {scan.status === "Finished" && (
               <FindingsTable
@@ -31,6 +41,11 @@ export default function App() {
         )}
 
         {requestError && <p className="error" role="alert">{requestError}</p>}
+        {requestError && canRetry && (
+          <button className="retry" type="button" onClick={retryScan}>
+            Retry
+          </button>
+        )}
       </section>
     </main>
   );

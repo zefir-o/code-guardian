@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi, type Mock } from "vitest";
 import App from "../src/App";
-import type { CriticalVulnerability } from "../src/api";
+import type { CriticalVulnerability } from "../src/types";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -67,7 +67,8 @@ describe("App", () => {
     await flushRequests();
 
     expect(screen.getByText("scan-1")).toBeInTheDocument();
-    expect(screen.getByText("Queued")).toBeInTheDocument();
+    expect(screen.getByText("Queued")).toHaveAttribute("aria-live", "polite");
+    expect(screen.getByText("Checking for updates every two seconds.")).toHaveAttribute("aria-live", "polite");
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock).toHaveBeenNthCalledWith(
       1,
@@ -143,6 +144,8 @@ describe("App", () => {
     expect(screen.getByText("CVE-1")).toBeInTheDocument();
     expect(screen.getByText("CVE-2")).toBeInTheDocument();
     expect(screen.getByText("Critical vulnerabilities (2)")).toBeInTheDocument();
+    expect(screen.getByRole("table").closest("[aria-live]")).toBeNull();
+    expect(screen.getByText("Finished")).toHaveAttribute("aria-live", "polite");
     expect(screen.queryByRole("button", { name: "Show more" })).not.toBeInTheDocument();
   });
 
@@ -255,7 +258,7 @@ describe("App", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
-  it("retries 404 responses three times with bounded backoff and then stops", async () => {
+  it("offers a manual retry for the same scan after bounded backoff stops", async () => {
     vi.useFakeTimers();
     const fetchMock = mockFetch(
       jsonResponse({ scanId: "scan-1", status: "Queued" }),
@@ -263,6 +266,7 @@ describe("App", () => {
       jsonResponse({ error: "scan not found" }, 404),
       jsonResponse({ error: "scan not found" }, 404),
       jsonResponse({ error: "scan not found" }, 404),
+      finished([]),
     );
     render(<App />);
     submitRepository();
@@ -281,6 +285,21 @@ describe("App", () => {
 
     await advanceTime(20000);
     expect(fetchMock).toHaveBeenCalledTimes(5);
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+    await advanceTime(1999);
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+    await advanceTime(1);
+
+    expect(fetchMock).toHaveBeenCalledTimes(6);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      6,
+      "/api/scan/scan-1?limit=200",
+      expect.objectContaining({ signal: expect.anything() }),
+    );
+    expect(screen.getByText("Finished")).toBeInTheDocument();
   });
 
   it("does not retry a malformed successful response", async () => {

@@ -1,4 +1,4 @@
-import type { CriticalVulnerability } from "../api";
+import type { CriticalVulnerability } from "../types";
 
 interface FindingsTableProps {
   findings: CriticalVulnerability[];

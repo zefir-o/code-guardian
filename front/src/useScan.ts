@@ -1,11 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import {
-  getScan,
-  HttpError,
-  ResponseValidationError,
-  submitScan,
-  type ScanResponse,
-} from "./api";
+import { getScan, HttpError, submitScan } from "./client";
+import { ResponseValidationError } from "./parse";
+import type { ScanResponse } from "./types";
 
 const POLL_INTERVAL_MS = 2000;
 const RETRY_DELAYS_MS = [2000, 4000, 8000] as const;
@@ -31,6 +27,8 @@ export function useScan() {
   const [findingError, setFindingError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [canRetry, setCanRetry] = useState(false);
+  const [retryAttempt, setRetryAttempt] = useState(0);
   const submissionController = useRef<AbortController | null>(null);
   const findingController = useRef<AbortController | null>(null);
 
@@ -55,6 +53,7 @@ export function useScan() {
         const nextScan = await getScan(scan.scanId, controller.signal, { limit: FINDING_PAGE_SIZE });
         if (!active) return;
         setRequestError(null);
+        setCanRetry(false);
         setScan(nextScan);
       } catch (error) {
         if (!active || isAbortError(error)) return;
@@ -67,6 +66,7 @@ export function useScan() {
           timer = window.setTimeout(() => void poll(), retryDelay);
         } else {
           setRequestError(`Status update failed: ${errorMessage(error)}`);
+          setCanRetry(true);
         }
       }
     }
@@ -77,7 +77,7 @@ export function useScan() {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [scan]);
+  }, [scan, retryAttempt]);
 
   const startScan = useCallback(async (repositoryUrl: string) => {
     const normalizedUrl = repositoryUrl.trim();
@@ -92,6 +92,7 @@ export function useScan() {
     setRequestError(null);
     setFindingError(null);
     setLoadingMore(false);
+    setCanRetry(false);
     setScan(null);
 
     try {
@@ -148,5 +149,21 @@ export function useScan() {
     }
   }, [scan]);
 
-  return { scan, requestError, findingError, submitting, loadingMore, startScan, loadMoreFindings };
+  const retryScan = useCallback(() => {
+    setRequestError(null);
+    setCanRetry(false);
+    setRetryAttempt((attempt) => attempt + 1);
+  }, []);
+
+  return {
+    scan,
+    requestError,
+    findingError,
+    submitting,
+    loadingMore,
+    canRetry,
+    startScan,
+    retryScan,
+    loadMoreFindings,
+  };
 }
