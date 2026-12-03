@@ -4,6 +4,7 @@ import { createServer } from "node:http";
 import type { WebServer } from "../service/ports/web-server.js";
 import type { ReadinessService } from "../service/readiness-service.js";
 import type { ScanService } from "../service/scan-service.js";
+import { registerGraphqlController } from "./graphql-controller.js";
 import { registerScanController } from "./scan-controller.js";
 
 export const HTTP_MAX_CONNECTIONS = 1024;
@@ -41,6 +42,7 @@ export async function buildHttpServer(options: HttpServerOptions): Promise<Fasti
     return { status: "ready" };
   });
   registerScanController(app, options.service);
+  registerGraphqlController(app, options.service);
   return app;
 }
 

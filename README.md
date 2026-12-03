@@ -228,6 +228,64 @@ curl 'http://localhost:3000/api/scan/<uuid>?limit=200&cursor=<nextCursor>'
 
 A paged `Finished` response has the same `scanId`, `status`, and `criticalVulnerabilities` fields, plus `nextCursor` when another page is available. Invalid pagination values return HTTP 400. This additive extension goes beyond the original brief; existing clients that omit both parameters are unchanged.
 
+### GraphQL
+
+`POST /api/graphql` exposes the same asynchronous scan service through this schema. GraphQL execution is POST-only; `GET /api/graphql` is not registered.
+
+```graphql
+type Scan {
+  id: ID!
+  status: String!
+  error: String
+  errorCode: String
+  criticalVulnerabilities: [Vulnerability!]
+  nextCursor: String
+}
+
+type Vulnerability {
+  VulnerabilityID: String!
+  PkgName: String!
+  InstalledVersion: String!
+  FixedVersion: String
+  Title: String
+  Severity: String!
+}
+
+type Query {
+  scan(id: ID!, limit: Int, cursor: String): Scan
+}
+
+type Mutation {
+  submitScan(repositoryUrl: String!): Scan!
+}
+```
+
+Submit a scan with a GraphQL mutation:
+
+```sh
+curl -X POST http://localhost:3000/api/graphql \
+  -H 'content-type: application/json' \
+  -d '{"query":"mutation($repositoryUrl: String!) { submitScan(repositoryUrl: $repositoryUrl) { id status } }","variables":{"repositoryUrl":"https://github.com/OWASP/NodeGoat"}}'
+```
+
+The mutation returns `Queued` immediately, using `id` rather than REST's `scanId`:
+
+```json
+{"data":{"submitScan":{"id":"<uuid>","status":"Queued"}}}
+```
+
+Query scan metadata and one finished-finding page:
+
+```sh
+curl -X POST http://localhost:3000/api/graphql \
+  -H 'content-type: application/json' \
+  -d '{"query":"query($id: ID!, $cursor: String) { scan(id: $id, limit: 200, cursor: $cursor) { id status error errorCode criticalVulnerabilities { VulnerabilityID PkgName InstalledVersion FixedVersion Title Severity } nextCursor } }","variables":{"id":"<uuid>"}}'
+```
+
+For the next page, set the `cursor` variable to the returned `nextCursor`. GraphQL finished results are always bounded: `limit` defaults to 500 and accepts 1–500, while `cursor` must be a positive safe-integer decimal string. A final page returns `nextCursor: null` when selected. `Queued`, `Scanning`, and `Failed` scans return metadata without reading findings and have `criticalVulnerabilities: null`; failed scans expose `error` and `errorCode` when available.
+
+Malformed documents, unknown fields, and invalid variables return standard GraphQL `errors` without executing the operation. Resolver errors use `extensions.code`: `BAD_USER_INPUT` for repository, ID, or pagination input, `NOT_FOUND` when `data.scan` is null for an unknown ID, and `INTERNAL_SERVER_ERROR` for sanitized unexpected failures. When `API_TOKEN` is configured, add `Authorization: Bearer <API_TOKEN>` to GraphQL requests just as for REST and readiness requests.
+
 Other endpoints:
 
 - `GET /health`: process liveness; always public.
@@ -508,4 +566,4 @@ trivy fs .
 
 ## Operational limits and future work
 
-This deliverable is a single-instance service. SQLite write locking and its claim semantics are not intended for multiple replicas; use PostgreSQL with database row locking before scaling horizontally. GraphQL, production frontend hosting, and per-scan container sandboxing are future work. The root Compose runtime already enforces whole-container memory limits as documented above. Finished responses use internal cursor pages for bounded memory, with optional public cursor pagination for clients that need bounded downloads. The optional frontend still runs through Vite's development server rather than a production web server. For production hardening, run as an unprivileged user with a read-only root filesystem and consider gVisor or seccomp for scanner isolation.
+This deliverable is a single-instance service. SQLite write locking and its claim semantics are not intended for multiple replicas; use PostgreSQL with database row locking before scaling horizontally. Production frontend hosting and per-scan container sandboxing are future work. The root Compose runtime already enforces whole-container memory limits as documented above. Finished REST responses use internal cursor pages for bounded memory, with optional public cursor pagination for clients that need bounded downloads; GraphQL finished responses always use bounded cursor pages. The optional frontend still runs through Vite's development server rather than a production web server. For production hardening, run as an unprivileged user with a read-only root filesystem and consider gVisor or seccomp for scanner isolation.

@@ -84,7 +84,7 @@ Optional extensions in the brief are:
 - A **GraphQL** API instead of REST, with a scan shape containing `id`, `status`, and `criticalVulnerabilities`.
 - A `docker-compose.yml` with the application service limited to `mem_limit: 200m` to exercise the streaming implementation.
 
-React is implemented as an optional bonus component; GraphQL remains unimplemented. The Compose memory-limit bonus is implemented with a configured `mem_limit: 200000000` and matching swap limit. The REST endpoints above are the baseline contract; GraphQL is an optional alternative rather than an additional implemented API.
+React and GraphQL are implemented as optional bonus components. The Compose memory-limit bonus is implemented with a configured `mem_limit: 200000000` and matching swap limit. The REST endpoints above remain the unchanged baseline contract; GraphQL is additionally exposed at `POST /api/graphql` with bounded finding pages.
 
 ## Build and run
 

@@ -17,4 +17,5 @@ import "./component/server-pool.test.js";
 import "./component/prisma-persistence.test.js";
 import "./component/node-workspace-manager.test.js";
 import "./component/http-server.test.js";
+import "./component/graphql-api.test.js";
 import "./memory/memory-regression.test.js";
