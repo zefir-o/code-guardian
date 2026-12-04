@@ -1,4 +1,3 @@
-import { PrismaClient } from "@prisma/client";
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { loadConfig } from "./config/env.js";
@@ -7,6 +6,7 @@ import { RepositoryUrlPolicy } from "./domain/repository-url.js";
 import { NodeWorkspaceManager } from "./infrastructure/filesystem/node-workspace-manager.js";
 import { GitRepositoryCloner } from "./infrastructure/git/git-repository-cloner.js";
 import { createPinoLogger, PinoLogger } from "./infrastructure/logging/pino-logger.js";
+import { createPrismaClient } from "./infrastructure/persistence/create-prisma-client.js";
 import { PrismaFindingStore } from "./infrastructure/persistence/prisma-finding-store.js";
 import { PrismaJobStore } from "./infrastructure/persistence/prisma-job-store.js";
 import { PrismaUnitOfWork } from "./infrastructure/persistence/prisma-unit-of-work.js";
@@ -70,7 +70,7 @@ export async function main(): Promise<void> {
     return;
   }
 
-  const prisma = new PrismaClient();
+  const prisma = createPrismaClient();
   let serverPool: TrivyServerPool | undefined;
   let workers: WorkerPool | undefined;
   let app: WebServer | undefined;

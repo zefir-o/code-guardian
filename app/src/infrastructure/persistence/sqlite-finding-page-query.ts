@@ -1,4 +1,4 @@
-import { Prisma, type Vulnerability } from "@prisma/client";
+import { Prisma, type Vulnerability } from "../../generated/prisma/client.js";
 import { CRITICAL_VULNERABILITY_OVERHEAD_BYTES } from "../../domain/critical-vulnerability.js";
 import type { FindingPageQuery } from "./finding-page-query.js";
 import type { PrismaStoreClient } from "./prisma-store-client.js";

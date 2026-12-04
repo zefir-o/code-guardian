@@ -1,10 +1,11 @@
-import { PrismaClient } from "@prisma/client";
 import { createRequire } from "node:module";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import type { PrismaClient } from "../../generated/prisma/client.js";
 import type { Logger } from "../../service/ports/logger.js";
 import { runCommand } from "../process/run-command.js";
+import { createPrismaClient } from "./create-prisma-client.js";
 
 const require = createRequire(import.meta.url);
 const SELF_TEST_DATABASE_PREFIX = "code-guardian-self-test-";
@@ -26,14 +27,13 @@ async function applyMigrations(databaseUrl: string, logger: Logger): Promise<voi
         prismaCli,
         "db",
         "execute",
-        "--url",
-        databaseUrl,
         "--file",
         join(migrationsRoot, migration, "migration.sql"),
       ],
       action: `self-test database migration ${migration}`,
       timeoutMs: 60_000,
       logger,
+      env: { CODE_GUARDIAN_DATABASE_URL: databaseUrl },
     });
   }
 }
@@ -47,7 +47,7 @@ export async function withTemporarySqliteDatabase<T>(
   try {
     const databaseUrl = `file:${join(directory, "self-test.db").replaceAll("\\", "/")}`;
     await applyMigrations(databaseUrl, logger);
-    prisma = new PrismaClient({ datasources: { db: { url: databaseUrl } } });
+    prisma = createPrismaClient(databaseUrl);
     return await work(prisma);
   } finally {
     try {

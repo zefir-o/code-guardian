@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=20 <25"
+    "node": ">=20.19.0 <25"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
@@ -19,12 +19,18 @@
     "test:typecheck": "tsc -p tsconfig.test.json"
   },
   "dependencies": {
-    "@prisma/client": "6.19.0"
+    "@prisma/adapter-better-sqlite3": "7.10.1",
+    "@prisma/client": "7.10.1"
   },
   "devDependencies": {
     "@types/node": "^20.19.25",
-    "prisma": "6.19.0",
+    "prisma": "7.10.1",
     "tsx": "^4.21.0",
     "typescript": "^5.9.3"
+  },
+  "overrides": {
+    "@prisma/config": {
+      "effect": "3.22.1"
+    }
   }
 }

@@ -11,7 +11,7 @@ brief required versus what we decided.
   pipeline, cleanup, error handling).
 - **Also ship:** the optional React frontend (Bonus A), the Docker Compose
   constrained-memory runtime, and its WSL acceptance harness (Bonus C).
-- **Out of scope:** GraphQL (Bonus B — noted below).
+- **Also ship:** GraphQL (Bonus B) alongside the required REST API; both transports use the same service layer.
 - The brief leaves "store" undefined and never asks for durability; we
   deliberately exceed it with a real database (see Persistence) because the
   target is a production-shaped service, while keeping the graded core
@@ -46,7 +46,7 @@ brief required versus what we decided.
   gateway (documented, not implemented).
 - Default port 3000 (`PORT` env).
 
-## Layering (GraphQL-ready)
+## Layering (REST and GraphQL)
 
 > **Note:** the architecture style is requirement-driven — the brief explicitly
 > asks for controller/service/worker separation. We use plain application-owned
@@ -67,8 +67,8 @@ brief required versus what we decided.
 - `app/src/infrastructure/` contains Prisma/SQLite, Trivy, Git, Node
   filesystem/subprocess, `stream-json`, and Pino implementations.
 - `app/src/index.ts` is the only composition root that selects concrete adapters.
-- A future GraphQL API becomes resolvers calling the same service layer;
-  nothing below the transport changes.
+- GraphQL resolvers and REST controllers call the same service layer; nothing
+  below the transport changes.
 
 ## HIGH architecture issues resolved
 

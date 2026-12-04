@@ -123,7 +123,7 @@ The self-test creates a Finished job in an isolated temporary SQLite database, r
 
 ## Development conventions
 
-The implementation uses Node.js 20+ ESM, TypeScript `strict` with `noUncheckedIndexedAccess`, `.js` import specifiers in TypeScript source, and constructor/function injection. Follow these existing conventions:
+The implementation uses Node.js 20.19+ ESM, TypeScript `strict` with `noUncheckedIndexedAccess`, `.js` import specifiers in TypeScript source, and constructor/function injection. Follow these existing conventions:
 
 - **Clean architecture is the primary goal** (see Project overview). Domain and service code must not import controller or infrastructure implementations. Application-owned contracts live in `app/src/service/ports/`; Prisma, Trivy, Fastify, Pino, filesystem, subprocess, and `stream-json` implementations stay in outer adapters. Only `app/src/index.ts` selects concrete implementations.
 - Preserve controller/service/worker separation. Workers coordinate use cases and ports without Trivy-specific scheduling; business policy belongs in domain/service code.

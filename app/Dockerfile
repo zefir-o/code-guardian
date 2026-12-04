@@ -29,9 +29,10 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY package.json package-lock.json ./
+COPY tsconfig.json ./
+COPY prisma.config.ts ./
 COPY prisma ./prisma
 RUN npm ci
-COPY tsconfig.json ./
 COPY src ./src
 RUN npm run build
 
@@ -41,6 +42,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY package.json package-lock.json ./
+COPY tsconfig.json ./
+COPY prisma.config.ts ./
 COPY prisma ./prisma
 RUN npm ci --omit=dev \
     && npm cache clean --force
@@ -55,6 +58,7 @@ COPY --from=trivy-download /usr/local/bin/trivy /usr/local/bin/trivy
 
 WORKDIR /app
 COPY package.json ./
+COPY prisma.config.ts ./
 COPY prisma ./prisma
 COPY --from=production-dependencies /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist

@@ -1,6 +1,7 @@
 import { stat } from "node:fs/promises";
 
-import { PrismaClient, type BenchmarkRun, type Prisma } from "../generated/prisma/index.js";
+import { PrismaBetterSqlite3 } from "@prisma/adapter-better-sqlite3";
+import { PrismaClient, type BenchmarkRun, type Prisma } from "../generated/prisma/client.js";
 import type { BenchmarkRunConfig } from "./config.js";
 import { resolveBenchmarkDatabaseUrl } from "./database-url.js";
 
@@ -83,7 +84,9 @@ export class BenchmarkStore {
 
   public constructor(databaseUrl: string, client?: PrismaClient) {
     this.databaseUrl = resolveBenchmarkDatabaseUrl(databaseUrl);
-    this.client = client ?? new PrismaClient({ datasources: { db: { url: this.databaseUrl } } });
+    this.client = client ?? new PrismaClient({
+      adapter: new PrismaBetterSqlite3({ url: this.databaseUrl }),
+    });
   }
 
   public async close(): Promise<void> {

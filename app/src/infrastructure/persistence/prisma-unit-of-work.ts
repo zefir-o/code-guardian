@@ -1,4 +1,4 @@
-import type { PrismaClient } from "@prisma/client";
+import type { PrismaClient } from "../../generated/prisma/client.js";
 import type { ScanTransaction, ScanUnitOfWork } from "../../service/ports/unit-of-work.js";
 import { PrismaAuditTrail } from "./prisma-audit-trail.js";
 import { PrismaJobStore } from "./prisma-job-store.js";

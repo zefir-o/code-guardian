@@ -54,7 +54,7 @@ export async function temporaryBenchmarkStore(t: TestContext): Promise<Benchmark
   const databaseUrl = resolveBenchmarkDatabaseUrl(`file:${databaseFile}`);
   const migration = spawnSync(process.execPath, [
     resolve("node_modules/prisma/build/index.js"),
-    "migrate", "deploy", "--schema", "prisma/schema.prisma",
+    "migrate", "deploy",
   ], {
     cwd: process.cwd(),
     env: { ...process.env, BENCHMARK_DATABASE_URL: databaseUrl },

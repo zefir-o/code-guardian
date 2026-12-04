@@ -1,4 +1,4 @@
-import type { Vulnerability } from "@prisma/client";
+import type { Vulnerability } from "../../generated/prisma/client.js";
 
 export interface FindingPageQuery {
   execute(

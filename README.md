@@ -2,9 +2,11 @@
 
 Code Guardian is an asynchronous Node.js/TypeScript backend that clones GitHub repositories, runs Trivy, streams the JSON report, and stores only `CRITICAL` vulnerabilities. It uses Fastify for HTTP, SQLite through Prisma for durable jobs and findings, and `stream-json` for bounded-memory report processing.
 
+**Documentation:** [Getting Started](docs/getting-started.md) · [Solution Architecture and Design Decisions](docs/solution-architecture.md)
+
 ## Requirements
 
-- Node.js 20 or later (tested with Node.js 24)
+- Node.js 20.19 or later (tested with Node.js 24)
 - npm
 - Git on `PATH`
 - Trivy **0.77.x** on `PATH` for local mode

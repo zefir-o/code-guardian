@@ -43,17 +43,21 @@ docker run --rm --network "$network" \
   "$image" node /tmp/http-load-client.mjs >"$evidence_dir/http-load-client.json"
 
 docker compose -p "$project" exec -T -e EXPECTED_JOB_COUNT="$expected_jobs" app node -e '
-  const { PrismaClient } = require("@prisma/client");
-  const prisma = new PrismaClient();
   (async () => {
-    const jobs = await prisma.job.count();
-    const queuedEvents = await prisma.jobEvent.count({ where: { status: "Queued" } });
-    const expected = Number(process.env.EXPECTED_JOB_COUNT);
-    if (jobs !== expected || queuedEvents !== expected) {
-      throw new Error(`expected ${expected} jobs and Queued events, received ${jobs} and ${queuedEvents}`);
+    const { createPrismaClient } = await import("/app/dist/infrastructure/persistence/create-prisma-client.js");
+    const prisma = createPrismaClient();
+    try {
+      const jobs = await prisma.job.count();
+      const queuedEvents = await prisma.jobEvent.count({ where: { status: "Queued" } });
+      const expected = Number(process.env.EXPECTED_JOB_COUNT);
+      if (jobs !== expected || queuedEvents !== expected) {
+        throw new Error(`expected ${expected} jobs and Queued events, received ${jobs} and ${queuedEvents}`);
+      }
+      console.log(JSON.stringify({ jobs, queuedEvents }));
+    } finally {
+      await prisma.$disconnect();
     }
-    console.log(JSON.stringify({ jobs, queuedEvents }));
-  })().finally(() => prisma.$disconnect()).catch((error) => {
+  })().catch((error) => {
     console.error(error);
     process.exitCode = 1;
   });

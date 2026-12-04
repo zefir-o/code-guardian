@@ -1,4 +1,4 @@
-import type { Job } from "@prisma/client";
+import type { Job } from "../../generated/prisma/client.js";
 import type { ScanErrorCode, ScanJob, ScanStatus } from "../../domain/scan.js";
 import type { CreateJobInput, JobStatusUpdate, JobStore } from "../../service/ports/job-store.js";
 import type { PrismaStoreClient } from "./prisma-store-client.js";

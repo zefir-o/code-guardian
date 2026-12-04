@@ -1,4 +1,4 @@
-import type { BenchmarkRun } from "../generated/prisma/index.js";
+import type { BenchmarkRun } from "../generated/prisma/client.js";
 import type { CompareCommand, IdCommand } from "./config.js";
 import { evaluateBudgets, type RunMetricsSnapshot } from "./metrics.js";
 import { BenchmarkStore } from "./store.js";
