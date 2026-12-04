@@ -101,6 +101,11 @@ them; they are no longer accepted implementation behavior.
   transaction, and claiming a job frees capacity. Restart recovery: jobs left
   in `Scanning` at startup are marked `Failed` ("service restarted"); `Queued`
   jobs resume automatically. Metadata queries never join or map findings.
+- **Persistence portability:** `PrismaFindingStore` delegates finding-page reads
+  to `FindingPageQuery`, with `SqliteFindingPageQuery` owning the dialect-specific
+  SQL. A future PostgreSQL implementation can replace that strategy without
+  changing paging policy, but a real migration still requires provider, schema,
+  configuration, and migration work; this is not a drop-in whole-database switch.
 - **`vulnerabilities` table** — CRITICAL findings, streamed from the report
   reader and written in batches capped at 500 items and 1 MiB. Reads use stable
   ascending numeric-ID cursors, at most 500 rows and 1 MiB per page, plus a

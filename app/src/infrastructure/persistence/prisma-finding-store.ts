@@ -1,10 +1,8 @@
-import { Prisma, type Vulnerability } from "@prisma/client";
-import {
-  CRITICAL_VULNERABILITY_OVERHEAD_BYTES,
-  criticalVulnerabilitySizeBytes,
-} from "../../domain/critical-vulnerability.js";
+import type { Vulnerability } from "@prisma/client";
+import { criticalVulnerabilitySizeBytes } from "../../domain/critical-vulnerability.js";
 import type { CriticalVulnerability } from "../../domain/scan.js";
 import type { FindingPage, FindingStore } from "../../service/ports/finding-store.js";
+import type { FindingPageQuery } from "./finding-page-query.js";
 import type { PrismaStoreClient } from "./prisma-store-client.js";
 
 const BATCH_SIZE = 500;
@@ -24,6 +22,7 @@ function toFinding(finding: Vulnerability): CriticalVulnerability {
 export class PrismaFindingStore implements FindingStore {
   constructor(
     private readonly prisma: PrismaStoreClient,
+    private readonly pageQuery: FindingPageQuery,
     private readonly maxPageBytes = FINDING_PAGE_BYTES,
   ) {
     if (!Number.isInteger(maxPageBytes) || maxPageBytes < 1) {
@@ -46,38 +45,7 @@ export class PrismaFindingStore implements FindingStore {
     if (cursorId !== undefined && (!Number.isSafeInteger(cursorId) || cursorId < 1)) {
       throw new Error("invalid finding cursor");
     }
-    const cursorPredicate = cursorId === undefined ? Prisma.empty : Prisma.sql`AND "id" > ${cursorId}`;
-    const rows = await this.prisma.$queryRaw<Vulnerability[]>`
-      WITH "candidates" AS (
-        SELECT
-          "id", "jobId", "VulnerabilityID", "PkgName", "InstalledVersion", "FixedVersion", "Title", "Severity",
-          COALESCE(
-            SUM("findingBytes") OVER (
-              ORDER BY "id" ASC ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
-            ),
-            0
-          ) AS "previousBytes"
-        FROM (
-          SELECT
-            "id", "jobId", "VulnerabilityID", "PkgName", "InstalledVersion", "FixedVersion", "Title", "Severity",
-            ${CRITICAL_VULNERABILITY_OVERHEAD_BYTES}
-              + COALESCE(LENGTH(CAST("VulnerabilityID" AS BLOB)), 0)
-              + COALESCE(LENGTH(CAST("PkgName" AS BLOB)), 0)
-              + COALESCE(LENGTH(CAST("InstalledVersion" AS BLOB)), 0)
-              + COALESCE(LENGTH(CAST("FixedVersion" AS BLOB)), 0)
-              + COALESCE(LENGTH(CAST("Title" AS BLOB)), 0)
-              + COALESCE(LENGTH(CAST("Severity" AS BLOB)), 0)
-            AS "findingBytes"
-          FROM "vulnerabilities"
-          WHERE "jobId" = ${scanId} ${cursorPredicate}
-        )
-      )
-      SELECT "id", "jobId", "VulnerabilityID", "PkgName", "InstalledVersion", "FixedVersion", "Title", "Severity"
-      FROM "candidates"
-      WHERE "previousBytes" < ${this.maxPageBytes}
-      ORDER BY "id" ASC
-      LIMIT ${limit}
-    `;
+    const rows = await this.pageQuery.execute(scanId, cursorId, limit, this.maxPageBytes);
     const findings = rows.map(toFinding);
     const pageBytes = findings.reduce((total, finding) => total + criticalVulnerabilitySizeBytes(finding), 0);
     const last = rows.at(-1);

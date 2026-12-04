@@ -7,6 +7,7 @@ import { PrismaAuditTrail } from "../../src/infrastructure/persistence/prisma-au
 import { PrismaFindingStore } from "../../src/infrastructure/persistence/prisma-finding-store.js";
 import { PrismaJobStore } from "../../src/infrastructure/persistence/prisma-job-store.js";
 import { PrismaUnitOfWork } from "../../src/infrastructure/persistence/prisma-unit-of-work.js";
+import { SqliteFindingPageQuery } from "../../src/infrastructure/persistence/sqlite-finding-page-query.js";
 import { criticalVulnerabilitySizeBytes } from "../../src/domain/critical-vulnerability.js";
 import { withTemporarySqliteDatabase } from "../../src/infrastructure/persistence/temporary-sqlite-database.js";
 import { ScanLifecycle } from "../../src/service/scan-lifecycle.js";
@@ -20,7 +21,7 @@ test("Prisma stores preserve job, finding, audit, transaction, and recovery beha
     assert.match(mainDatabase, /code-guardian-self-test-/);
 
     const jobs = new PrismaJobStore(prisma);
-    const findings = new PrismaFindingStore(prisma);
+    const findings = new PrismaFindingStore(prisma, new SqliteFindingPageQuery(prisma));
     const audit = new PrismaAuditTrail(prisma);
     const unitOfWork = new PrismaUnitOfWork(prisma);
     const lifecycle = new ScanLifecycle(unitOfWork);
@@ -63,7 +64,7 @@ test("Prisma stores preserve job, finding, audit, transaction, and recovery beha
     assert.deepEqual(await findings.getPage("first", fullFinalPage.nextCursor, 1), { findings: [] });
     const repeated = createFinding({ VulnerabilityID: "CVE-BYTE", Title: "x".repeat(256) });
     await findings.appendBatch("second", [repeated, repeated, repeated]);
-    const byteBounded = new PrismaFindingStore(prisma, criticalVulnerabilitySizeBytes(repeated) * 2);
+    const byteBounded = new PrismaFindingStore(prisma, new SqliteFindingPageQuery(prisma), criticalVulnerabilitySizeBytes(repeated) * 2);
     const bytePageOne = await byteBounded.getPage("second", undefined, 500);
     assert.equal(bytePageOne.findings.length, 2);
     assert.ok(bytePageOne.nextCursor);
