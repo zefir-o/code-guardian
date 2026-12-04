@@ -18,13 +18,15 @@ run_workload() {
   local service="${COMPOSE_SERVICE:-app}"
   local result_container_path="${RESULT_CONTAINER_PATH:-/tmp/code-guardian-memory-evidence.json}"
   local workspace_mount=(--volume /workspace)
+  local compose=(docker compose)
   if [[ "$service" == "disk-full" ]]; then
     workspace_mount=()
+    compose+=(-f docker-compose.yml -f docker-compose.verification.yml)
   fi
   remove_container "$name"
   rm -f "$evidence_dir/$mode.json"
   set +e
-  COMPOSE_PROFILES="${COMPOSE_PROFILES:-}" IMAGE_REF="$image" docker compose run --name "$name" --no-deps --volume /app/data "${workspace_mount[@]}" \
+  COMPOSE_PROFILES="${COMPOSE_PROFILES:-}" IMAGE_REF="$image" "${compose[@]}" run --name "$name" --no-deps --volume /app/data "${workspace_mount[@]}" \
     --entrypoint bash -e MEMORY_MODE="$mode" -e IMAGE_REF="$image" -e MEMORY_RESULT_PATH="$result_container_path" \
     -e TRIVY_MODE="${TRIVY_MODE:-local}" -e TRIVY_SERVERS="${TRIVY_SERVERS:-}" \
     "$service" /app/scripts/memory/container-runner.sh "$@"

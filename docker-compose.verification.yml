@@ -1,0 +1,10 @@
+services:
+  disk-full:
+    extends:
+      file: docker-compose.yml
+      service: app
+    profiles: ["verification"]
+    volumes: !override
+      - ${APP_DATA_SOURCE:-app-data}:/app/data
+    tmpfs:
+      - /workspace:rw,size=1048576,mode=1777

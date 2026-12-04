@@ -112,7 +112,13 @@ Mount the **whole** data directory, not only `code-guardian.db`, so SQLite WAL/s
 
 `docker compose down` preserves named volumes. `docker compose down --volumes` deliberately deletes the application's named data and workspace volumes along with other project volumes, so use it only when that history is disposable. Persistent workspace contents can be inspected or cleared independently after abnormal container loss without touching the database volume.
 
-The verification-only `disk-full` service mounts a writable 1 MiB `tmpfs` at `/workspace`. This is deterministic failure injection, not evidence that Compose enforces real disk capacity or that a physical limited device was tested.
+The verification-only `disk-full` service is defined separately in `docker-compose.verification.yml` and mounts a writable 1 MiB `tmpfs` at `/workspace`. This is deterministic failure injection, not evidence that Compose enforces real disk capacity or that a physical limited device was tested. To run it instead of the normal `app` service, load both Compose files and enable its profile:
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.verification.yml --profile verification up -d disk-full
+```
+
+The normal `docker compose up -d app` workflow does not load the verification override.
 
 ### Build and run through WSL
 

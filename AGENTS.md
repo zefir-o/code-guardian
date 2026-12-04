@@ -24,6 +24,7 @@ The authoritative assignment details are in `docs/Backend - Gadi .pdf`.
 - `app/scripts/generate-fixture.ts`: streaming generator for Trivy-shaped reports of a configurable size.
 - `app/scripts/memory/`: WSL/Compose acceptance runner, cgroup peak/limit checks, Trivy client/DB provenance, simultaneous 10K GET/POST workloads with an external client, real API scans, negative controls, and failure-path checks.
 - `app/Dockerfile`, `app/.dockerignore`, `docker-compose.yml`: digest-pinned, multi-stage Node 24/Trivy 0.77.0 image and exact-byte constrained application runtime with independent data/workspace mounts; Prisma CLI remains a production dependency for startup migrations.
+- `docker-compose.verification.yml`: optional override loaded with the root Compose file for the profiled `disk-full` service and its writable 1 MiB `/workspace` tmpfs; normal application Compose workflows do not load it.
 - `bench/Dockerfile`, `bench/.dockerignore`, `docker-compose.benchmark.yml`: digest-pinned benchmark-only Node 24 image and independent Compose project, external application network, exact 536,870,912-byte memory limit, and `benchmark-data` volume at `/bench/data`.
 - `front/Dockerfile`, `front/nginx/default.conf.template`, `docker-compose.front.yml`: digest-pinned Node build and unprivileged Nginx static runtime, SPA fallback, `/api` proxying, and unchanged host/container port behavior.
 - `bench/`: self-contained npm benchmark package and Docker build context; local benchmark npm commands run from this directory.
