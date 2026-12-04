@@ -66,8 +66,24 @@ export class BoundedScheduler<T, R> {
     const deadline = this.options.clock.now() + this.options.maxDurationMs;
     const rateLimiter = new RateLimiter(this.options.requestsPerSecond, this.options.clock);
     const scans = new Semaphore(this.options.scanConcurrency);
-    const batcher = new ResultBatcher<R>(this.options.batchSize, async (results) => {
-      await this.options.writeBatch(results, this.nextOrdinal);
+    let durableNextOrdinal = this.nextOrdinal;
+    const completedOrdinals = new Set<number>();
+    const checkpointFor = (ordinals: readonly number[]): number => {
+      const candidates = new Set(completedOrdinals);
+      for (const ordinal of ordinals) candidates.add(ordinal);
+      let checkpoint = durableNextOrdinal;
+      while (candidates.has(checkpoint)) checkpoint += 1;
+      return checkpoint;
+    };
+    const batcher = new ResultBatcher<R>(this.options.batchSize, async (entries) => {
+      const ordinals = entries.map((entry) => entry.ordinal);
+      const checkpoint = checkpointFor(ordinals);
+      await this.options.writeBatch(entries.map((entry) => entry.result), checkpoint);
+      for (const ordinal of ordinals) completedOrdinals.add(ordinal);
+      durableNextOrdinal = checkpoint;
+      for (const ordinal of completedOrdinals) {
+        if (ordinal < durableNextOrdinal) completedOrdinals.delete(ordinal);
+      }
     });
     const externalSignal = this.options.signal;
     const abort = () => this.stop("signal");
@@ -81,16 +97,19 @@ export class BoundedScheduler<T, R> {
       while (this.stopReason === null && this.nextOrdinal < this.options.total) {
         try {
           await rateLimiter.wait(this.controller.signal);
-          if (this.stopReason !== null || this.options.clock.now() >= deadline) {
-            if (this.stopReason === null) this.stop("duration");
+          if (this.stopReason !== null || this.options.clock.now() >= deadline || this.nextOrdinal >= this.options.total) {
+            if (this.stopReason === null && this.options.clock.now() >= deadline) this.stop("duration");
             break;
           }
           const ordinal = this.nextOrdinal;
           this.nextOrdinal += 1;
           const item = await this.options.caseAt(ordinal);
-          if (item === undefined) continue;
+          if (item === undefined) {
+            completedOrdinals.add(ordinal);
+            continue;
+          }
           const result = await this.options.execute(item, ordinal, context);
-          await batcher.add(result);
+          await batcher.add(result, ordinal);
           this.processed += 1;
         } catch (error) {
           if (this.controller.signal.aborted && this.stopReason !== null) break;
@@ -103,6 +122,11 @@ export class BoundedScheduler<T, R> {
     await Promise.all(workers);
     try {
       await batcher.flush();
+      const finalCheckpoint = checkpointFor([]);
+      if (finalCheckpoint !== durableNextOrdinal) {
+        await this.options.writeBatch([], finalCheckpoint);
+        durableNextOrdinal = finalCheckpoint;
+      }
     } catch (error) {
       this.error = error instanceof Error ? error : new Error(String(error));
       if (this.stopReason === null) this.stop(error instanceof SchedulerStopError ? error.reason : "harness-error");
@@ -164,31 +188,39 @@ class RateLimiter {
   }
 }
 
+interface OrdinalResult<R> {
+  readonly result: R;
+  readonly ordinal: number;
+}
+
 class ResultBatcher<R> {
-  private batch: R[] = [];
+  private batch: Array<OrdinalResult<R>> = [];
   private chain: Promise<void> = Promise.resolve();
 
-  public constructor(private readonly size: number, private readonly write: (results: readonly R[]) => Promise<void>) {}
+  public constructor(
+    private readonly size: number,
+    private readonly write: (entries: readonly OrdinalResult<R>[]) => Promise<void>,
+  ) {}
 
-  public async add(result: R): Promise<void> {
-    this.batch.push(result);
+  public async add(result: R, ordinal: number): Promise<void> {
+    this.batch.push({ result, ordinal });
     if (this.batch.length < this.size) return;
-    const results = this.batch;
+    const entries = this.batch;
     this.batch = [];
-    await this.enqueue(results);
+    await this.enqueue(entries);
   }
 
   public async flush(): Promise<void> {
     if (this.batch.length > 0) {
-      const results = this.batch;
+      const entries = this.batch;
       this.batch = [];
-      await this.enqueue(results);
+      await this.enqueue(entries);
     }
     await this.chain;
   }
 
-  private async enqueue(results: readonly R[]): Promise<void> {
-    const operation = this.chain.then(() => this.write(results));
+  private async enqueue(entries: readonly OrdinalResult<R>[]): Promise<void> {
+    const operation = this.chain.then(() => this.write(entries));
     this.chain = operation.catch(() => undefined);
     await operation;
   }

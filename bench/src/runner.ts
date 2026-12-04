@@ -143,10 +143,10 @@ async function execute(
           return { ...result, ordinal: testCase.ordinal };
         },
         writeBatch: async (results, nextOrdinal) => {
-          for (const result of results) metrics.record(result);
           globalOrdinal = soak ? cycleBase + nextOrdinal : nextOrdinal;
           try {
             await store.appendCases(runId, results, { nextOrdinal: globalOrdinal, ...(soak ? { cycle } : {}) });
+            for (const result of results) metrics.record(result);
             await importer?.importNew(store, runId);
           } catch (error) {
             if (isBenchmarkStorageError(error)) throw new SchedulerStopError("storage-limit");

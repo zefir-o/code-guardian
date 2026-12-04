@@ -13,7 +13,7 @@ export interface JobStore {
   createJob(input: CreateJobInput): Promise<ScanJob>;
   getJob(id: string): Promise<ScanJob | undefined>;
   findNextQueued(): Promise<ScanJob | undefined>;
-  listByStatus(status: ScanStatus): Promise<ScanJob[]>;
+  listByStatus(status: ScanStatus, limit: number): Promise<ScanJob[]>;
   updateStatus(
     id: string,
     update: JobStatusUpdate,

@@ -124,13 +124,17 @@ test("recovers interrupted jobs and skips updates lost to races", async () => {
 
   const stale = [createJob({ id: "one", status: "Scanning" }), createJob({ id: "two", status: "Scanning" })];
   const harness = lifecycleHarness({
-    async listByStatus(status) { assert.equal(status, "Scanning"); return stale; },
+    async listByStatus(status, limit) {
+      assert.equal(status, "Scanning");
+      assert.equal(limit, 100);
+      return stale;
+    },
     async updateStatus(id, update, expectedStatus) {
       harness.updates.push({ id, update, expectedStatus });
       return id === "one" ? createJob({ id, status: "Failed" }) : undefined;
     },
   });
-  assert.equal(await harness.lifecycle.recoverInterruptedJobs(), 2);
+  assert.equal(await harness.lifecycle.recoverInterruptedJobs(), 1);
   assert.deepEqual(harness.updates.map(({ id, expectedStatus }) => ({ id, expectedStatus })), [
     { id: "one", expectedStatus: "Scanning" },
     { id: "two", expectedStatus: "Scanning" },
@@ -140,4 +144,32 @@ test("recovers interrupted jobs and skips updates lost to races", async () => {
     status: "Failed",
     failure: { code: "SERVICE_RESTARTED", message: "service restarted" },
   });
+});
+
+test("recovery reads bounded batches and reports only durable transitions", async () => {
+  const scanning = new Map(
+    Array.from({ length: 205 }, (_, index) => [`job-${index}`, createJob({ id: `job-${index}`, status: "Scanning" })]),
+  );
+  const readSizes: number[] = [];
+  const harness = lifecycleHarness({
+    async listByStatus(status, limit) {
+      assert.equal(status, "Scanning");
+      assert.equal(limit, 100);
+      const batch = [...scanning.values()].slice(0, limit);
+      readSizes.push(batch.length);
+      return batch;
+    },
+    async updateStatus(id, update, expectedStatus) {
+      assert.equal(expectedStatus, "Scanning");
+      const current = scanning.get(id);
+      if (!current) return undefined;
+      scanning.delete(id);
+      return createJob({ id, status: update.status });
+    },
+  });
+
+  assert.equal(await harness.lifecycle.recoverInterruptedJobs(), 205);
+  assert.deepEqual(readSizes, [100, 100, 5]);
+  assert.equal(scanning.size, 0);
+  assert.equal(harness.auditEvents.length, 205);
 });

@@ -33,7 +33,6 @@ model Vulnerability {
   Severity         String
   job              Job     @relation(fields: [jobId], references: [id], onDelete: Cascade)
 
-  @@index([jobId])
   @@index([jobId, id])
   @@map("vulnerabilities")
 }

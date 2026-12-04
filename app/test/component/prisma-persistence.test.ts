@@ -36,7 +36,8 @@ test("Prisma stores preserve job, finding, audit, transaction, and recovery beha
     assert.equal(claimed?.status, "Scanning");
     assert.equal(await jobs.updateStatus("first", { status: "Scanning" }, "Queued"), undefined);
     assert.equal((await jobs.findNextQueued())?.id, "second");
-    assert.deepEqual((await jobs.listByStatus("Queued")).map((job) => job.id), ["second"]);
+    assert.deepEqual((await jobs.listByStatus("Queued", 100)).map((job) => job.id), ["second"]);
+    await assert.rejects(jobs.listByStatus("Queued", 0), /status list limit must be positive/);
 
     await findings.appendBatch("first", []);
     await findings.appendBatch("first", [

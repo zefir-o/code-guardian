@@ -224,10 +224,11 @@ export class BenchmarkStore {
   }
 
   public async markResumed(runId: string): Promise<void> {
-    await this.client.benchmarkRun.update({
-      where: { id: runId },
+    const resumed = await this.client.benchmarkRun.updateMany({
+      where: { id: runId, state: "Interrupted" },
       data: { state: "Running", finishedAt: null, terminalError: null },
     });
+    if (resumed.count !== 1) throw new Error("Only an Interrupted benchmark run can be resumed");
   }
 
   public async addRequested(runId: string, additional: number): Promise<void> {
@@ -235,7 +236,7 @@ export class BenchmarkStore {
   }
 
   public async resourceEvidence(runId: string): Promise<BenchmarkResourceEvidence> {
-    const [aggregate, statuses] = await Promise.all([
+    const [aggregate, statuses, minimumHeadroomRows] = await Promise.all([
       this.client.benchmarkResourceSample.aggregate({
         where: { runId },
         _count: { _all: true },
@@ -246,15 +247,29 @@ export class BenchmarkStore {
           cgroupCurrentBytes: true,
           cgroupPeakBytes: true,
           configuredLimit: true,
-          effectiveLimit: true,
         },
       }),
       this.client.benchmarkResourceSample.groupBy({ by: ["accountingStatus"], where: { runId }, _count: { _all: true } }),
+      this.client.$queryRaw<Array<{ cgroupPeakBytes: bigint; effectiveLimit: bigint }>>`
+        SELECT "cgroupPeakBytes", "effectiveLimit"
+        FROM "benchmark_resource_samples"
+        WHERE "runId" = ${runId}
+          AND "cgroupPeakBytes" IS NOT NULL
+          AND "effectiveLimit" IS NOT NULL
+        ORDER BY ("effectiveLimit" - "cgroupPeakBytes") ASC, "cgroupPeakBytes" DESC, "effectiveLimit" ASC
+        LIMIT 1
+      `,
     ]);
     const counts = Object.fromEntries(statuses.map((status) => [status.accountingStatus, status._count._all]));
-    const kernelPeakBytes = bigintString(aggregate._max.cgroupPeakBytes);
-    const effectiveLimitBytes = bigintString(aggregate._max.effectiveLimit);
-    const limitExceeded = kernelPeakBytes !== null && effectiveLimitBytes !== null && BigInt(kernelPeakBytes) > BigInt(effectiveLimitBytes);
+    const minimumHeadroom = minimumHeadroomRows[0];
+    const kernelPeakBytes = minimumHeadroom
+      ? minimumHeadroom.cgroupPeakBytes.toString()
+      : bigintString(aggregate._max.cgroupPeakBytes);
+    const effectiveLimitBytes = minimumHeadroom?.effectiveLimit.toString() ?? null;
+    const headroomBytes = minimumHeadroom
+      ? (minimumHeadroom.effectiveLimit - minimumHeadroom.cgroupPeakBytes).toString()
+      : null;
+    const limitExceeded = minimumHeadroom !== undefined && minimumHeadroom.cgroupPeakBytes > minimumHeadroom.effectiveLimit;
     const inconclusive = aggregate._count._all === 0
       || (counts.available ?? 0) === 0
       || (counts.unavailable ?? 0) > 0
@@ -273,7 +288,7 @@ export class BenchmarkStore {
       kernelPeakBytes,
       configuredLimitBytes: bigintString(aggregate._max.configuredLimit),
       effectiveLimitBytes,
-      headroomBytes: kernelPeakBytes !== null && effectiveLimitBytes !== null ? (BigInt(effectiveLimitBytes) - BigInt(kernelPeakBytes)).toString() : null,
+      headroomBytes,
       verdict: limitExceeded ? "limit-exceeded" : inconclusive ? "inconclusive" : "available",
       caveats: [
         "Sampled process/current maxima are not kernel lifetime peaks.",

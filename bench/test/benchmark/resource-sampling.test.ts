@@ -142,6 +142,42 @@ test("kernel peak above the effective limit fails the memory verdict", async (t)
   assert.match(evidence.caveats.join(" "), /exceeds the effective cgroup limit/);
 });
 
+test("a later higher limit cannot hide a per-sample memory exceedance", async (t) => {
+  const store = await temporaryBenchmarkStore(t);
+  await store.createRun("changing-limit", benchmarkConfig(), benchmarkEnvironment);
+  await store.recordResourceSamples("changing-limit", [{
+    containerId: "container", timestamp: new Date(0), elapsedMs: 0,
+    cgroupPeakBytes: 201n, effectiveLimit: 200n, accountingStatus: "available",
+  }, {
+    containerId: "container", timestamp: new Date(1_000), elapsedMs: 1_000,
+    cgroupPeakBytes: 250n, effectiveLimit: 1_000n, accountingStatus: "available",
+  }]);
+
+  const evidence = await store.resourceEvidence("changing-limit");
+  assert.equal(evidence.kernelPeakBytes, "201");
+  assert.equal(evidence.effectiveLimitBytes, "200");
+  assert.equal(evidence.headroomBytes, "-1");
+  assert.equal(evidence.verdict, "limit-exceeded");
+});
+
+test("non-violating evidence reports the minimum headroom from one coherent sample", async (t) => {
+  const store = await temporaryBenchmarkStore(t);
+  await store.createRun("minimum-headroom", benchmarkConfig(), benchmarkEnvironment);
+  await store.recordResourceSamples("minimum-headroom", [{
+    containerId: "container", timestamp: new Date(0), elapsedMs: 0,
+    cgroupPeakBytes: 800n, effectiveLimit: 1_000n, accountingStatus: "available",
+  }, {
+    containerId: "container", timestamp: new Date(1_000), elapsedMs: 1_000,
+    cgroupPeakBytes: 180n, effectiveLimit: 200n, accountingStatus: "available",
+  }]);
+
+  const evidence = await store.resourceEvidence("minimum-headroom");
+  assert.equal(evidence.kernelPeakBytes, "180");
+  assert.equal(evidence.effectiveLimitBytes, "200");
+  assert.equal(evidence.headroomBytes, "20");
+  assert.equal(evidence.verdict, "available");
+});
+
 test("import offsets advance only after durable full and partial batches", async (t) => {
   for (const count of [100, 2]) {
     const store = await temporaryBenchmarkStore(t);

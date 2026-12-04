@@ -38,8 +38,13 @@ export class PrismaJobStore implements JobStore {
     return job ? toScanJob(job) : undefined;
   }
 
-  async listByStatus(status: ScanStatus): Promise<ScanJob[]> {
-    const jobs = await this.prisma.job.findMany({ where: { status }, orderBy: { createdAt: "asc" } });
+  async listByStatus(status: ScanStatus, limit: number): Promise<ScanJob[]> {
+    if (!Number.isInteger(limit) || limit < 1) throw new Error("status list limit must be positive");
+    const jobs = await this.prisma.job.findMany({
+      where: { status },
+      orderBy: { createdAt: "asc" },
+      take: limit,
+    });
     return jobs.map(toScanJob);
   }
 

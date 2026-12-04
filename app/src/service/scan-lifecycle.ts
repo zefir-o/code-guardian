@@ -2,6 +2,8 @@ import type { ScanJob } from "../domain/scan.js";
 import type { JobStatusUpdate } from "./ports/job-store.js";
 import type { ScanUnitOfWork } from "./ports/unit-of-work.js";
 
+const RECOVERY_BATCH_SIZE = 100;
+
 export class ScanLifecycle {
   constructor(private readonly unitOfWork: ScanUnitOfWork) {}
 
@@ -40,15 +42,22 @@ export class ScanLifecycle {
   }
 
   async recoverInterruptedJobs(): Promise<number> {
-    return this.unitOfWork.run(async ({ jobs, audit }) => {
-      const stale = await jobs.listByStatus("Scanning");
-      for (const job of stale) {
-        const failure = { code: "SERVICE_RESTARTED", message: "service restarted" } as const;
-        const updated = await jobs.updateStatus(job.id, { status: "Failed", failure }, "Scanning");
-        if (!updated) continue;
-        await audit.record({ scanId: job.id, status: "Failed", error: failure.message });
-      }
-      return stale.length;
-    });
+    let recovered = 0;
+    while (true) {
+      const batch = await this.unitOfWork.run(async ({ jobs, audit }) => {
+        const stale = await jobs.listByStatus("Scanning", RECOVERY_BATCH_SIZE);
+        let updatedCount = 0;
+        for (const job of stale) {
+          const failure = { code: "SERVICE_RESTARTED", message: "service restarted" } as const;
+          const updated = await jobs.updateStatus(job.id, { status: "Failed", failure }, "Scanning");
+          if (!updated) continue;
+          await audit.record({ scanId: job.id, status: "Failed", error: failure.message });
+          updatedCount += 1;
+        }
+        return { listed: stale.length, updated: updatedCount };
+      });
+      recovered += batch.updated;
+      if (batch.listed < RECOVERY_BATCH_SIZE) return recovered;
+    }
   }
 }

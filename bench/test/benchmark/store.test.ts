@@ -101,3 +101,15 @@ test("benchmark store rejects a duplicate run identity", async (t) => {
   assert.equal(await store.client.benchmarkRun.count(), 1);
   assert.ok(store instanceof BenchmarkStore);
 });
+
+test("resume claims the interrupted state atomically", async (t) => {
+  const store = await temporaryBenchmarkStore(t);
+  await store.createRun("resume-race", benchmarkConfig(), benchmarkEnvironment);
+  await store.finishRun("resume-race", "Interrupted", {});
+
+  const claims = await Promise.allSettled([store.markResumed("resume-race"), store.markResumed("resume-race")]);
+  assert.equal(claims.filter((claim) => claim.status === "fulfilled").length, 1);
+  assert.equal(claims.filter((claim) => claim.status === "rejected").length, 1);
+  assert.equal((await store.getRun("resume-race"))?.state, "Running");
+  await assert.rejects(store.markResumed("resume-race"), /Only an Interrupted benchmark run/);
+});

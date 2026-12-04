@@ -30,7 +30,7 @@ model BenchmarkRun {
   createdAt       DateTime  @default(now())
   startedAt       DateTime  @default(now())
   finishedAt      DateTime?
-  updatedAt       DateTime  @updatedAt
+  updatedAt       DateTime  @default(now()) @updatedAt
   cases           BenchmarkCase[]
   samples         BenchmarkResourceSample[]
   cycles          BenchmarkCycle[]

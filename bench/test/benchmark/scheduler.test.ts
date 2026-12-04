@@ -153,3 +153,54 @@ test("bounded scheduler enforces run duration", async () => {
   assert.equal(result.stopReason, "duration");
   assert.equal(result.nextOrdinal, 1);
 });
+
+test("durable checkpoints do not advance past an in-flight ordinal", async () => {
+  let releaseSecond: () => void = () => undefined;
+  const secondMayFail = new Promise<void>((resolve) => { releaseSecond = resolve; });
+  const writes: Array<{ results: readonly number[]; nextOrdinal: number }> = [];
+  const result = await new BoundedScheduler<number, number>({
+    total: 2,
+    concurrency: 2,
+    scanConcurrency: 1,
+    requestsPerSecond: null,
+    maxDurationMs: 60_000,
+    batchSize: 1,
+    clock: new TestClock(),
+    caseAt: (ordinal) => ordinal,
+    execute: async (ordinal) => {
+      if (ordinal === 1) {
+        await secondMayFail;
+        throw new Error("in-flight case failed");
+      }
+      return ordinal;
+    },
+    writeBatch: async (results, nextOrdinal) => {
+      writes.push({ results: [...results], nextOrdinal });
+      releaseSecond();
+    },
+  }).run();
+
+  assert.deepEqual(writes, [{ results: [0], nextOrdinal: 1 }]);
+  assert.equal(result.stopReason, "harness-error");
+  assert.match(result.error?.message ?? "", /in-flight case failed/);
+});
+
+test("already persisted ordinals advance the final checkpoint without new cases", async () => {
+  const writes: Array<{ results: readonly number[]; nextOrdinal: number }> = [];
+  const result = await new BoundedScheduler<number, number>({
+    total: 3,
+    concurrency: 2,
+    scanConcurrency: 1,
+    requestsPerSecond: null,
+    maxDurationMs: 60_000,
+    batchSize: 2,
+    clock: new TestClock(),
+    caseAt: () => undefined,
+    execute: async (ordinal) => ordinal,
+    writeBatch: async (results, nextOrdinal) => { writes.push({ results: [...results], nextOrdinal }); },
+  }).run();
+
+  assert.equal(result.stopReason, null);
+  assert.equal(result.processed, 0);
+  assert.deepEqual(writes, [{ results: [], nextOrdinal: 3 }]);
+});
