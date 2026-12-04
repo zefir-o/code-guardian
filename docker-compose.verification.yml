@@ -1,4 +1,20 @@
 services:
+  local-200m:
+    extends:
+      file: docker-compose.yml
+      service: app
+    profiles: ["verification"]
+    environment:
+      TRIVY_MODE: local
+      TRIVY_SERVERS: ""
+      SCAN_WORKERS: "1"
+    mem_limit: 200000000
+    memswap_limit: 200000000
+    ports: !override []
+    volumes: !override
+      - verification-local-data:/app/data
+      - verification-local-workspace:/workspace
+
   disk-full:
     extends:
       file: docker-compose.yml
@@ -8,3 +24,7 @@ services:
       - ${APP_DATA_SOURCE:-app-data}:/app/data
     tmpfs:
       - /workspace:rw,size=1048576,mode=1777
+
+volumes:
+  verification-local-data:
+  verification-local-workspace:

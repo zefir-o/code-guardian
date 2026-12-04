@@ -12,7 +12,7 @@ rm -rf /workspace/code-guardian
 
 peak_path=/sys/fs/cgroup/memory.peak
 [[ -r "$peak_path" ]] || peak_path=/sys/fs/cgroup/memory.max_usage_in_bytes
-node /app/node_modules/prisma/build/index.js migrate deploy
+NODE_OPTIONS="--max-old-space-size=48 --max-semi-space-size=1" node /app/node_modules/prisma/build/index.js migrate deploy
 printf '{"stage":"migrations","peakBytes":%s}\n' "$(<"$peak_path")"
 node /app/dist/index.js >"$log" 2>&1 &
 service_pid=$!

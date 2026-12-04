@@ -11,6 +11,10 @@ remove_container() {
   docker rm -f -v "$1" >/dev/null 2>&1 || true
 }
 
+remove_local_verification_volumes() {
+  docker volume rm code-guardian_verification-local-data code-guardian_verification-local-workspace >/dev/null 2>&1 || true
+}
+
 run_workload() {
   local mode="$1"
   shift
@@ -18,16 +22,23 @@ run_workload() {
   local service="${COMPOSE_SERVICE:-app}"
   local result_container_path="${RESULT_CONTAINER_PATH:-/tmp/code-guardian-memory-evidence.json}"
   local workspace_mount=(--volume /workspace)
+  local prepared_fixture_mount=()
+  if [[ "$mode" == "fixture-200m" ]]; then
+    prepared_fixture_mount=(--volume "$evidence_dir/code-guardian-525m-fixture.json:/fixture/trivy-fixture.json:ro")
+  fi
   local compose=(docker compose)
   if [[ "$service" == "disk-full" ]]; then
     workspace_mount=()
+  fi
+  if [[ "$service" != "app" ]]; then
     compose+=(-f docker-compose.yml -f docker-compose.verification.yml)
   fi
   remove_container "$name"
   rm -f "$evidence_dir/$mode.json"
   set +e
-  COMPOSE_PROFILES="${COMPOSE_PROFILES:-}" IMAGE_REF="$image" "${compose[@]}" run --name "$name" --no-deps --volume /app/data "${workspace_mount[@]}" \
+  COMPOSE_PROFILES="${COMPOSE_PROFILES:-}" IMAGE_REF="$image" "${compose[@]}" run --name "$name" --no-deps --volume /app/data "${workspace_mount[@]}" "${prepared_fixture_mount[@]}" \
     --entrypoint bash -e MEMORY_MODE="$mode" -e IMAGE_REF="$image" -e MEMORY_RESULT_PATH="$result_container_path" \
+    -e EXPECTED_CRITICAL_COUNT="${EXPECTED_CRITICAL_COUNT:-}" \
     -e TRIVY_MODE="${TRIVY_MODE:-local}" -e TRIVY_SERVERS="${TRIVY_SERVERS:-}" \
     "$service" /app/scripts/memory/container-runner.sh "$@"
   local run_status=$?
@@ -121,6 +132,34 @@ case "${1:-}" in
   local)
     TRIVY_MODE=local run_workload local bash /app/scripts/memory/api-workload.sh local
     ;;
+  local-200m-scan)
+    trap remove_local_verification_volumes EXIT
+    COMPOSE_PROFILES=verification COMPOSE_SERVICE=local-200m TRIVY_MODE=local \
+      run_workload local-200m-scan bash /app/scripts/memory/api-workload.sh local
+    ;;
+  fixture-200m)
+    trap 'rm -f "$evidence_dir/code-guardian-525m-fixture.json"; remove_local_verification_volumes' EXIT
+    generator_stats="$(docker run --rm --entrypoint node --volume "$evidence_dir:/fixture" "$image" \
+      /app/scripts/generate-fixture.ts /fixture/code-guardian-525m-fixture.json 525)"
+    printf '%s\n' "$generator_stats"
+    critical_count_pattern='"criticalCount":([0-9]+)'
+    [[ "$generator_stats" =~ $critical_count_pattern ]]
+    expected_critical_count="${BASH_REMATCH[1]}"
+    if EXPECTED_CRITICAL_COUNT="$expected_critical_count" COMPOSE_PROFILES=verification COMPOSE_SERVICE=local-200m TRIVY_MODE=local \
+      run_workload fixture-200m bash /app/scripts/memory/prepared-fixture-workload.sh; then
+      fixture_status=0
+    else
+      fixture_status=$?
+    fi
+    rm -f "$evidence_dir/code-guardian-525m-fixture.json"
+    remove_local_verification_volumes
+    trap - EXIT
+    exit "$fixture_status"
+    ;;
+  local-200m)
+    "$0" local-200m-scan
+    "$0" fixture-200m
+    ;;
   large-scan)
     TRIVY_MODE=local run_workload large-scan env EXPECTED_SCAN_COUNT=1 \
       REPOSITORY_URL="${LARGE_REPOSITORY_URL:-https://github.com/microsoft/vscode}" \
@@ -158,7 +197,7 @@ case "${1:-}" in
     "$0" failures
     ;;
   *)
-    echo 'usage: app/scripts/memory/verify-wsl.sh build|missing-accounting|negative-control|limits|http-load|fixture|local|large-scan|server|clone-limit|failures|all' >&2
+    echo 'usage: app/scripts/memory/verify-wsl.sh build|missing-accounting|negative-control|limits|http-load|fixture|local|local-200m|local-200m-scan|fixture-200m|large-scan|server|clone-limit|failures|all' >&2
     exit 2
     ;;
 esac

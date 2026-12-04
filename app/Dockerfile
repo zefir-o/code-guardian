@@ -77,4 +77,4 @@ EXPOSE 3000
 HEALTHCHECK --interval=5s --timeout=3s --start-period=30s --retries=12 \
   CMD curl -fsS http://127.0.0.1:3000/health || exit 1
 
-CMD ["sh", "-c", "node node_modules/prisma/build/index.js migrate deploy && exec node dist/index.js"]
+CMD ["sh", "-c", "NODE_OPTIONS='--max-old-space-size=48 --max-semi-space-size=1' node node_modules/prisma/build/index.js migrate deploy && exec node dist/index.js"]

@@ -33,7 +33,10 @@ async function applyMigrations(databaseUrl: string, logger: Logger): Promise<voi
       action: `self-test database migration ${migration}`,
       timeoutMs: 60_000,
       logger,
-      env: { CODE_GUARDIAN_DATABASE_URL: databaseUrl },
+      env: {
+        CODE_GUARDIAN_DATABASE_URL: databaseUrl,
+        NODE_OPTIONS: "--max-old-space-size=48 --max-semi-space-size=1",
+      },
     });
   }
 }

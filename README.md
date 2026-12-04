@@ -83,7 +83,8 @@ The Compose application uses:
 
 - `mem_limit: 200000000` and `memswap_limit: 200000000` (no swap);
 - `SCAN_WORKERS=1` and `API_CONCURRENCY=16`;
-- `NODE_OPTIONS=--max-old-space-size=64 --max-semi-space-size=1`;
+- `NODE_OPTIONS=--max-old-space-size=64 --max-semi-space-size=1` for the application;
+- Prisma migration commands use `--max-old-space-size=48 --max-semi-space-size=1`;
 - `TRIVY_SKIP_DB_UPDATE=true` and `TRIVY_SKIP_JAVA_DB_UPDATE=true` because the databases are already in the image.
 
 The numeric value is intentional: Compose `200m` means 200 MiB (209,715,200 bytes), whereas this configuration requests exactly 200,000,000 bytes. On the measured 4,096-byte-page WSL kernel, the effective cgroup limit is **199,999,488 bytes** after page alignment. The harness verifies both Docker's exact configured values and the effective limit.
@@ -142,7 +143,30 @@ Run the complete suite through WSL after building:
 bash app/scripts/memory/verify-wsl.sh all
 ```
 
-Individual commands are `missing-accounting`, `negative-control`, `limits`, `http-load`, `fixture`, `local`, `large-scan`, `server`, and `failures`. Results are written as structured JSON under `tmp/memory-evidence/`. Every positive workload runs in a fresh container with anonymous database and workspace volumes; `disk-full` uses its verification tmpfs instead. The runner uses cgroup v2 `memory.max`, `memory.swap.max`, and `memory.peak`, with v1 limit/swap/`memory.max_usage_in_bytes` fallbacks. Docker's OOM and exit state are checked on the host. Missing accounting, incorrect enforcement, OOM, a peak above the effective limit, incorrect results, and incomplete cleanup all fail.
+Individual commands are `missing-accounting`, `negative-control`, `limits`, `http-load`, `fixture`, `local`, `local-200m`, `large-scan`, `server`, and `failures`. Results are written as structured JSON under `tmp/memory-evidence/`. Every positive workload runs in a fresh container with anonymous database and workspace volumes; `disk-full` uses its verification tmpfs instead. The runner uses cgroup v2 `memory.max`, `memory.swap.max`, and `memory.peak`, with v1 limit/swap/`memory.max_usage_in_bytes` fallbacks. Docker's OOM and exit state are checked on the host. Missing accounting, incorrect enforcement, OOM, a peak above the effective limit, incorrect results, and incomplete cleanup all fail.
+
+For an explicit local-mode profile at the stricter **200,000,000-byte** limit, run:
+
+```sh
+bash app/scripts/memory/verify-wsl.sh build
+bash app/scripts/memory/verify-wsl.sh local-200m
+```
+
+The `local-200m` service is defined in `docker-compose.verification.yml` behind the `verification` profile. It uses local Trivy mode, one scan worker, dedicated verification volumes, no published ports, and exactly 200,000,000 bytes for both memory and memory+swap. The command produces two independent evidence files under `tmp/memory-evidence/`:
+
+- `local-200m-scan.json`: two real Git clone → local Trivy → application API scans, with Git, Trivy, Node, SQLite, and helpers inside the same constrained container.
+- `fixture-200m.json`: parsing of a 525 MiB JSON report in the local-mode image under the same limit. A separate, unconstrained generator container creates the fixture first; the measured container mounts it read-only, so fixture-generation memory and write-cache pressure are excluded from the parser evidence.
+
+These are complementary proofs: the real scans do not generate a 500 MiB report, and Trivy is idle while the synthetic fixture is parsed. The profile therefore verifies local Git/Trivy/application operation and large-report parsing under 200 MB, but does **not** claim that Trivy generated the 525 MiB fixture or that a real 500 MiB-producing scan fits.
+
+A final 2026-12-04 run of `local-200m` passed with Node 24.14.1, Git 2.39.5, Trivy 0.77.0, cgroup v2, and swap disabled. The kernel's page-aligned effective limit was 199,999,488 bytes:
+
+| Workload | Correctness | Whole-container peak | Headroom |
+| --- | --- | ---: | ---: |
+| Two real local NodeGoat scans | 12 CRITICAL each; `Finished`; cleanup | 156,012,544 bytes | 43,986,944 bytes |
+| Prepared 525 MiB fixture | 550,505,078 bytes; 16,421 CRITICAL persisted; cleanup | 128,671,744 bytes | 71,327,744 bytes |
+
+The real-scan evidence recorded Trivy `VmHWM` of 123,858,944 bytes. The prepared fixture was generated outside the measured cgroup and mounted read-only. These results supersede neither the separate large-repository risks documented below nor the requirement to measure a genuinely 500 MiB-producing repository if that scenario is required.
 
 `http-load` launches 10,000 simultaneous GETs and then 10,000 simultaneous valid POSTs from a separate, unconstrained client container. Connection-limit resets are retried for a bounded period. It requires every response to be correct, every returned scan ID to be unique, and exactly 10,001 persisted jobs and `Queued` audit events including the seed. No Git/Trivy scan runs during this workload because the app uses an unavailable server pool; this isolates HTTP, queueing, and persistence memory from scanner memory.
 
