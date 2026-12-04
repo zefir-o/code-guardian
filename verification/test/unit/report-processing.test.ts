@@ -114,6 +114,25 @@ test("skips and counts malformed CRITICAL records without losing valid findings"
   });
 });
 
+test("rejects a single retained finding that exceeds the batch byte budget", async () => {
+  const oversized = createFinding({ Title: "x".repeat(1024) });
+  const findingBytes = criticalVulnerabilitySizeBytes(oversized);
+  const store = new RecordingFindingStore();
+  const service = new ReportProcessingService(
+    readerOf([oversized]),
+    store,
+    new RecordingLogger(),
+    500,
+    findingBytes - 1,
+  );
+
+  await assert.rejects(
+    service.process("scan-oversized", "report.json"),
+    new RegExp(`retained CRITICAL finding exceeds the ${findingBytes - 1}-byte batch budget`),
+  );
+  assert.deepEqual(store.batches, []);
+});
+
 test("propagates reader failures", async () => {
   const failure = new Error("reader failed");
   const reader: ReportReader = {

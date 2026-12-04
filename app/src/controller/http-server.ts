@@ -4,11 +4,11 @@ import { createServer } from "node:http";
 import type { WebServer } from "../service/ports/web-server.js";
 import type { ReadinessService } from "../service/readiness-service.js";
 import type { ScanService } from "../service/scan-service.js";
+import { HTTP_LISTEN_BACKLOG, HTTP_MAX_BODY_BYTES, HTTP_MAX_CONNECTIONS } from "./http-limits.js";
 import { registerGraphqlController } from "./graphql-controller.js";
 import { registerScanController } from "./scan-controller.js";
 
-export const HTTP_MAX_CONNECTIONS = 1024;
-const HTTP_LISTEN_BACKLOG = 10_000;
+export { HTTP_MAX_BODY_BYTES, HTTP_MAX_CONNECTIONS } from "./http-limits.js";
 
 interface HttpServerOptions {
   service: ScanService;
@@ -20,9 +20,11 @@ interface HttpServerOptions {
 export async function buildHttpServer(options: HttpServerOptions): Promise<FastifyInstance> {
   const app = Fastify({
     loggerInstance: options.logger,
+    bodyLimit: HTTP_MAX_BODY_BYTES,
     serverFactory: (handler) => {
       const server = createServer(handler);
       server.maxConnections = HTTP_MAX_CONNECTIONS;
+      server.maxRequestsPerSocket = 1;
       return server;
     },
     ajv: { customOptions: { coerceTypes: false, removeAdditional: false } },

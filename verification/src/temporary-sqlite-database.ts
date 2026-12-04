@@ -22,6 +22,7 @@ async function applyMigrations(databaseUrl: string, logger: Logger): Promise<voi
     logger,
     env: {
       CODE_GUARDIAN_DATABASE_URL: databaseUrl,
+      NODE_V8_COVERAGE: undefined,
       NODE_OPTIONS: process.platform === "win32"
         ? "--max-old-space-size=56 --max-semi-space-size=1"
         : "--max-old-space-size=48 --max-semi-space-size=1",

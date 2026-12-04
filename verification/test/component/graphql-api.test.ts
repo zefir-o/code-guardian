@@ -197,15 +197,15 @@ test("GraphQL rejects deeply nested inline and named fragments without executing
     },
   });
   let inlineSelection = "id";
-  for (let index = 0; index < 2_000; index += 1) {
+  for (let index = 0; index < 60; index += 1) {
     inlineSelection = `... on Scan { ${inlineSelection} }`;
   }
-  const namedFragments = Array.from({ length: 2_000 }, (_, index) =>
-    index === 1_999
+  const namedFragments = Array.from({ length: 60 }, (_, index) =>
+    index === 59
       ? `fragment Fragment${index} on Scan { id }`
       : `fragment Fragment${index} on Scan { ...Fragment${index + 1} }`);
-  const unusedFragments = Array.from({ length: 2_000 }, (_, index) =>
-    index === 1_999
+  const unusedFragments = Array.from({ length: 60 }, (_, index) =>
+    index === 59
       ? `fragment Unused${index} on Scan { id }`
       : `fragment Unused${index} on Scan { ...Unused${index + 1} }`);
   const queries = [

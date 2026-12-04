@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import pino from "../../../app/node_modules/pino/pino.js";
 
-import { buildHttpServer, HTTP_MAX_CONNECTIONS } from "../../../app/dist/controller/http-server.js";
+import { buildHttpServer, HTTP_MAX_BODY_BYTES, HTTP_MAX_CONNECTIONS } from "../../../app/dist/controller/http-server.js";
+import { finishedResponse, FINISHED_RESPONSE_BUFFER_BYTES } from "../../../app/dist/controller/scan-controller.js";
 import type { FastifyInstance } from "../../../app/node_modules/fastify/fastify.js";
-import { InvalidRepositoryUrlError, ScanSubmissionOverloadError } from "../../../app/dist/service/errors.js";
+import { InvalidRepositoryUrlError, OperationOverloadError, ScanSubmissionOverloadError } from "../../../app/dist/service/errors.js";
 import type { FindingStore } from "../../../app/dist/service/ports/finding-store.js";
 import type { JobStore } from "../../../app/dist/service/ports/job-store.js";
 import type { ScanUnitOfWork } from "../../../app/dist/service/ports/unit-of-work.js";
@@ -67,6 +68,23 @@ test("validates submission schemas before calling the service", async (t) => {
   assert.equal(submissions, 0);
 });
 
+test("bounds REST and GraphQL request bodies before route validation", async (t) => {
+  const app = await httpServer(t);
+  const submission = await app.inject({
+    method: "POST",
+    url: "/api/scan",
+    payload: { repositoryUrl: "x".repeat(9 * 1024) },
+  });
+  assert.equal(submission.statusCode, 413);
+
+  const graphql = await app.inject({
+    method: "POST",
+    url: "/api/graphql",
+    payload: { query: "x".repeat(HTTP_MAX_BODY_BYTES) },
+  });
+  assert.equal(graphql.statusCode, 413);
+});
+
 test("returns exact 202 and domain-driven 400 responses", async (t) => {
   let received = "";
   const app = await httpServer(t, {
@@ -102,6 +120,16 @@ test("returns 503 with Retry-After and a stable body when submissions are overlo
   assert.equal(response.statusCode, 503);
   assert.equal(response.headers["retry-after"], "1");
   assert.deepEqual(response.json(), { error: "scan submission backlog is full" });
+});
+
+test("returns 503 when bounded read admission is overloaded", async (t) => {
+  const app = await httpServer(t, {
+    async getScan() { throw new OperationOverloadError(); },
+  });
+  const response = await app.inject({ method: "GET", url: "/api/scan/scan-1" });
+  assert.equal(response.statusCode, 503);
+  assert.equal(response.headers["retry-after"], "1");
+  assert.deepEqual(response.json(), { error: "operation backlog is full" });
 });
 
 test("releases submission capacity after a disconnected client's persistence settles", async (t) => {
@@ -185,6 +213,7 @@ test("keeps health public and enforces bearer authentication everywhere else", a
 test("returns health and readiness probe payloads", async (t) => {
   const healthy = await httpServer(t);
   assert.equal(healthy.server.maxConnections, HTTP_MAX_CONNECTIONS);
+  assert.equal(healthy.server.maxRequestsPerSocket, 1);
   assert.deepEqual((await healthy.inject({ method: "GET", url: "/health" })).json(), { status: "ok" });
   assert.deepEqual((await healthy.inject({ method: "GET", url: "/ready" })).json(), { status: "ready" });
 
@@ -239,6 +268,19 @@ test("streams empty and multi-page finished findings as complete JSON", async (t
       criticalVulnerabilities: pages.flat(),
     });
   }
+});
+
+test("uses a bounded byte buffer for streamed finished responses", async (t) => {
+  const app = await httpServer(t);
+  const response = finishedResponse(app, {
+    scanId: "finished",
+    status: "Finished",
+    criticalVulnerabilities: (async function*() {})(),
+  });
+
+  assert.equal(response.readableObjectMode, false);
+  assert.equal(response.readableHighWaterMark, FINISHED_RESPONSE_BUFFER_BYTES);
+  response.destroy();
 });
 
 test("returns opt-in finding pages and forwards limit and cursor options", async (t) => {

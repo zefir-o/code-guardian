@@ -136,8 +136,9 @@ them; they are no longer accepted implementation behavior.
 - The app has independent Trivy-download, build, production-dependency, and
   runtime stages. Prisma CLI is a production dependency because migrations run
   before every application start. The runtime keeps generated Prisma Client,
-  migrations, compiled service code, the fixture generator, and memory scripts,
-  but excludes the app source tree and general build dependencies.
+  migrations, and compiled service code, but excludes the app source tree,
+  general build dependencies, the fixture generator, and memory scripts. Those
+  verification assets remain in `verification/`, outside the production image.
 - The frontend builds static assets with Node and serves them from
   unprivileged Nginx on container port 5173. Its template preserves `/api`
   proxying and adds SPA fallback; local Vite development remains unchanged.

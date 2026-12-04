@@ -12,6 +12,7 @@ export default function App() {
     findingError,
     submitting,
     loadingMore,
+    pollingPaused,
     canRetry,
     startScan,
     selectScan,
@@ -38,7 +39,7 @@ export default function App() {
 
         {selectedScan && (
           <section className="status-panel">
-            <ScanStatus scan={selectedScan} />
+            <ScanStatus scan={selectedScan} pollingPaused={pollingPaused} />
             {selectedScan.status === "Finished" && (
               <FindingsTable
                 key={selectedScan.scanId}

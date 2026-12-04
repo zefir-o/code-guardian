@@ -18,7 +18,8 @@ import type {
   GraphQLResolveInfo,
   SelectionSetNode,
 } from "graphql";
-import { InvalidRepositoryUrlError, ScanSubmissionOverloadError } from "../service/errors.js";
+import { InvalidRepositoryUrlError, OperationOverloadError, ScanSubmissionOverloadError } from "../service/errors.js";
+import { HTTP_MAX_BODY_BYTES } from "./http-limits.js";
 import type { ScanService } from "../service/scan-service.js";
 
 const DEFAULT_FINDING_LIMIT = 500;
@@ -303,6 +304,7 @@ export function registerGraphqlController(app: FastifyInstance, service: ScanSer
   app.post<{ Body: GraphqlBody }>(
     "/api/graphql",
     {
+      bodyLimit: HTTP_MAX_BODY_BYTES,
       schema: {
         body: {
           type: "object",
@@ -374,7 +376,7 @@ export function registerGraphqlController(app: FastifyInstance, service: ScanSer
                 }
                 const fragments = new Map(Object.entries(info.fragments));
                 if (findingPageCount(info.fieldNodes, fragments) === 0) {
-                  const scan = await service.getScanMetadata(arguments_.id);
+                  const scan = await service.getScanMetadata(arguments_.id, request.signal);
                   if (!scan) {
                     throw new GraphQLError("Scan not found", { extensions: { code: "NOT_FOUND" } });
                   }
@@ -384,7 +386,7 @@ export function registerGraphqlController(app: FastifyInstance, service: ScanSer
                 const scan = await service.getScan(arguments_.id, {
                   limit: limit ?? DEFAULT_FINDING_LIMIT,
                   ...(cursorArgument !== undefined ? { cursor: String(Number(cursorArgument)) } : {}),
-                });
+                }, request.signal);
                 if (!scan) {
                   throw new GraphQLError("Scan not found", { extensions: { code: "NOT_FOUND" } });
                 }
@@ -398,6 +400,10 @@ export function registerGraphqlController(app: FastifyInstance, service: ScanSer
                   criticalVulnerabilities: scan.status === "Finished" ? scan.criticalVulnerabilities : null,
                 };
               } catch (error) {
+                if (error instanceof OperationOverloadError) {
+                  reply.code(503).header("Retry-After", "1");
+                  throw new GraphQLError(error.message, { extensions: { code: "SERVICE_UNAVAILABLE" } });
+                }
                 throw resolverError(app, error);
               }
             },

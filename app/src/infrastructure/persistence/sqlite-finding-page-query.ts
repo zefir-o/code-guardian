@@ -19,32 +19,34 @@ export class SqliteFindingPageQuery implements FindingPageQuery {
       WITH "candidates" AS (
         SELECT
           "id", "jobId", "VulnerabilityID", "PkgName", "InstalledVersion", "FixedVersion", "Title", "Severity",
+          ${CRITICAL_VULNERABILITY_OVERHEAD_BYTES}
+            + COALESCE(LENGTH(CAST("VulnerabilityID" AS BLOB)), 0)
+            + COALESCE(LENGTH(CAST("PkgName" AS BLOB)), 0)
+            + COALESCE(LENGTH(CAST("InstalledVersion" AS BLOB)), 0)
+            + COALESCE(LENGTH(CAST("FixedVersion" AS BLOB)), 0)
+            + COALESCE(LENGTH(CAST("Title" AS BLOB)), 0)
+            + COALESCE(LENGTH(CAST("Severity" AS BLOB)), 0)
+          AS "findingBytes"
+        FROM "vulnerabilities"
+        WHERE "jobId" = ${scanId} ${cursorPredicate}
+        ORDER BY "id" ASC
+        LIMIT ${limit + 1}
+      ), "measured" AS (
+        SELECT
+          "candidates".*,
           COALESCE(
             SUM("findingBytes") OVER (
               ORDER BY "id" ASC ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
             ),
             0
           ) AS "previousBytes"
-        FROM (
-          SELECT
-            "id", "jobId", "VulnerabilityID", "PkgName", "InstalledVersion", "FixedVersion", "Title", "Severity",
-            ${CRITICAL_VULNERABILITY_OVERHEAD_BYTES}
-              + COALESCE(LENGTH(CAST("VulnerabilityID" AS BLOB)), 0)
-              + COALESCE(LENGTH(CAST("PkgName" AS BLOB)), 0)
-              + COALESCE(LENGTH(CAST("InstalledVersion" AS BLOB)), 0)
-              + COALESCE(LENGTH(CAST("FixedVersion" AS BLOB)), 0)
-              + COALESCE(LENGTH(CAST("Title" AS BLOB)), 0)
-              + COALESCE(LENGTH(CAST("Severity" AS BLOB)), 0)
-            AS "findingBytes"
-          FROM "vulnerabilities"
-          WHERE "jobId" = ${scanId} ${cursorPredicate}
-        )
+        FROM "candidates"
       )
       SELECT "id", "jobId", "VulnerabilityID", "PkgName", "InstalledVersion", "FixedVersion", "Title", "Severity"
-      FROM "candidates"
+      FROM "measured"
       WHERE "previousBytes" < ${maxPageBytes}
       ORDER BY "id" ASC
-      LIMIT ${limit}
+      LIMIT ${limit + 1}
     `,
     );
   }

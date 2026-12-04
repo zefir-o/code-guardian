@@ -16,13 +16,14 @@ export class StreamJsonReportReader implements ReportReader {
   constructor(
     private readonly maxVulnerabilityBytes = 1024 ** 2,
     private readonly readChunkBytes = 64 * 1024,
+    private readonly maxJsonDepth = 100,
   ) {}
 
   async *readVulnerabilities(reportPath: string): AsyncGenerator<unknown> {
     const values = streamValues.asStream();
     const processing = pipeline(
       createReadStream(reportPath, { highWaterMark: this.readChunkBytes }),
-      new VulnerabilityByteLimiter(this.maxVulnerabilityBytes),
+      new VulnerabilityByteLimiter(this.maxVulnerabilityBytes, this.maxJsonDepth),
       parser.asStream({ maxPackedLength: this.maxVulnerabilityBytes }),
       pick.asStream({ filter: VULNERABILITY_PATH }),
       values,

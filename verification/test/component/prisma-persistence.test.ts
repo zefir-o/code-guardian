@@ -83,6 +83,19 @@ test("Prisma stores preserve job, finding, audit, transaction, and recovery beha
       [...bytePageOne.findings, ...bytePageTwo.findings].map((finding) => finding.VulnerabilityID),
       ["CVE-BYTE", "CVE-BYTE", "CVE-BYTE"],
     );
+    await jobs.createJob({ id: "oversized", repositoryUrl: "https://github.com/oversized/repo" });
+    const oversized = createFinding({ VulnerabilityID: "CVE-OVERSIZED", Title: "x".repeat(1024) });
+    await findings.appendBatch("oversized", [oversized]);
+    const strictPageBudget = new PrismaFindingStore(
+      prisma,
+      new SqliteFindingPageQuery(prisma),
+      criticalVulnerabilitySizeBytes(oversized) - 1,
+    );
+    await assert.rejects(
+      strictPageBudget.getPage("oversized", undefined, 500),
+      /stored finding exceeds the .* page budget/,
+    );
+
     const keysetPlan = await prisma.$queryRaw<Array<{ detail: string }>>`
       EXPLAIN QUERY PLAN
       SELECT id FROM vulnerabilities

@@ -11,7 +11,7 @@ name="$project-app-1"
 expected_limit=200000000
 expected_jobs=10001
 mkdir -p "$evidence_dir"
-rm -f "$evidence_dir/http-load.json" "$evidence_dir/http-load-client.json" "$evidence_dir/http-load-database.json"
+rm -f "$evidence_dir/http-load.json" "$evidence_dir/http-load-client.json" "$evidence_dir/http-load-client-error.log" "$evidence_dir/http-load-database.json"
 
 cleanup() {
   status=$?
@@ -19,6 +19,9 @@ cleanup() {
     docker inspect "$name" --format '{{json .State}}' || true
     docker exec "$name" sh -c 'cat /sys/fs/cgroup/memory.peak 2>/dev/null; cat /sys/fs/cgroup/memory.current 2>/dev/null' || true
     docker logs --tail 30 "$name" || true
+    if [[ -f "$evidence_dir/http-load-client-error.log" ]]; then
+      cat "$evidence_dir/http-load-client-error.log" >&2 || true
+    fi
   fi
   docker compose -p "$project" down -v --remove-orphans >/dev/null 2>&1 || true
   return "$status"
@@ -40,7 +43,8 @@ done
 
 docker run --rm --network "$network" \
   --volume "$root/verification/scripts/memory/http-load-client.mjs:/tmp/http-load-client.mjs:ro" \
-  "$image" node /tmp/http-load-client.mjs >"$evidence_dir/http-load-client.json"
+  "$image" node --max-old-space-size=256 --max-semi-space-size=1 /tmp/http-load-client.mjs \
+    >"$evidence_dir/http-load-client.json" 2>"$evidence_dir/http-load-client-error.log"
 
 docker compose -p "$project" exec -T -e EXPECTED_JOB_COUNT="$expected_jobs" app node -e '
   (async () => {
@@ -69,8 +73,23 @@ read -r configured_memory configured_swap oom running <<<"$state"
 [[ "$oom" == false && "$running" == true ]]
 page_size="$(getconf PAGE_SIZE)"
 expected_effective_limit=$((expected_limit / page_size * page_size))
-limit_bytes="$(docker compose -p "$project" exec -T app cat /sys/fs/cgroup/memory.max)"
-peak_bytes="$(docker compose -p "$project" exec -T app cat /sys/fs/cgroup/memory.peak)"
+read_memory_accounting() {
+  local values
+  for _ in $(seq 1 30); do
+    if values="$(docker compose -p "$project" exec -T app sh -c '
+      IFS= read -r limit </sys/fs/cgroup/memory.max
+      IFS= read -r peak </sys/fs/cgroup/memory.peak
+      printf "%s %s\n" "$limit" "$peak"
+    ' 2>/dev/null)"; then
+      printf '%s\n' "$values"
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+accounting="$(read_memory_accounting)"
+read -r limit_bytes peak_bytes <<<"$accounting"
 [[ "$limit_bytes" == "$expected_effective_limit" ]]
 [[ "$peak_bytes" =~ ^[0-9]+$ ]]
 (( peak_bytes <= limit_bytes ))

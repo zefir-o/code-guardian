@@ -165,6 +165,20 @@ test("handles a root without Results and an empty Results array", async (t) => {
   }
 });
 
+test("accepts the configured container depth and rejects deeper JSON before materialization", async (t) => {
+  const atLimit = `${"[".repeat(100)}0${"]".repeat(100)}`;
+  const overLimit = `${"[".repeat(101)}0${"]".repeat(101)}`;
+  const acceptedPath = await rawReport(t, atLimit);
+  const rejectedPath = await rawReport(t, overLimit);
+  const reader = new StreamJsonReportReader(1024, 8, 100);
+
+  assert.deepEqual(await collect(reader.readVulnerabilities(acceptedPath)), []);
+  await assert.rejects(
+    collect(reader.readVulnerabilities(rejectedPath)),
+    /JSON container depth exceeds the limit of 100/,
+  );
+});
+
 test("rejects malformed JSON", async (t) => {
   const directory = await temporaryDirectory(t, "code-guardian-reader-test-");
   const path = join(directory, "malformed.json");

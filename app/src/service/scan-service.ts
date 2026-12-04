@@ -65,8 +65,8 @@ export class ScanService {
     return this.submissions.submit(validation.repositoryUrl);
   }
 
-  async getScanMetadata(scanId: string): Promise<ScanMetadata | undefined> {
-    const job = await this.readOperations.run(() => this.jobs.getJob(scanId));
+  async getScanMetadata(scanId: string, signal?: AbortSignal): Promise<ScanMetadata | undefined> {
+    const job = await this.readOperations.run(() => this.jobs.getJob(scanId), signal);
     if (!job) return undefined;
     return {
       scanId: job.id,
@@ -76,13 +76,14 @@ export class ScanService {
     };
   }
 
-  async getScan(scanId: string, page?: ScanPageOptions): Promise<ScanResult | undefined> {
-    const job = await this.readOperations.run(() => this.jobs.getJob(scanId));
+  async getScan(scanId: string, page?: ScanPageOptions, signal?: AbortSignal): Promise<ScanResult | undefined> {
+    const job = await this.readOperations.run(() => this.jobs.getJob(scanId), signal);
     if (!job) return undefined;
     if (job.status === "Finished") {
       if (page) {
-        const result = await this.readOperations.run(() =>
-          this.findings.getPage(scanId, page.cursor, page.limit ?? FINDING_PAGE_SIZE),
+        const result = await this.readOperations.run(
+          () => this.findings.getPage(scanId, page.cursor, page.limit ?? FINDING_PAGE_SIZE),
+          signal,
         );
         return {
           scanId: job.id,
@@ -91,7 +92,7 @@ export class ScanService {
           ...(result.nextCursor ? { nextCursor: result.nextCursor } : {}),
         };
       }
-      return { scanId: job.id, status: "Finished", criticalVulnerabilities: this.iterateFindings(scanId) };
+      return { scanId: job.id, status: "Finished", criticalVulnerabilities: this.iterateFindings(scanId, signal) };
     }
     return {
       scanId: job.id,
@@ -101,10 +102,13 @@ export class ScanService {
     };
   }
 
-  private async *iterateFindings(scanId: string): AsyncGenerator<CriticalVulnerability> {
+  private async *iterateFindings(scanId: string, signal?: AbortSignal): AsyncGenerator<CriticalVulnerability> {
     let cursor: string | undefined;
     do {
-      const page = await this.readOperations.run(() => this.findings.getPage(scanId, cursor, FINDING_PAGE_SIZE));
+      const page = await this.readOperations.run(
+        () => this.findings.getPage(scanId, cursor, FINDING_PAGE_SIZE),
+        signal,
+      );
       for (const finding of page.findings) yield finding;
       cursor = page.nextCursor;
     } while (cursor !== undefined);

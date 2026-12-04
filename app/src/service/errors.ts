@@ -14,6 +14,13 @@ export class ScanSubmissionOverloadError extends Error {
   }
 }
 
+export class OperationOverloadError extends Error {
+  constructor() {
+    super("operation backlog is full");
+    this.name = "OperationOverloadError";
+  }
+}
+
 export class ScanFailureError extends Error {
   constructor(
     readonly failure: ScanFailure,

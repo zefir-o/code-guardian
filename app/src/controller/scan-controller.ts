@@ -1,7 +1,8 @@
 import type { FastifyInstance } from "fastify";
 import { Readable } from "node:stream";
-import { InvalidRepositoryUrlError, ScanSubmissionOverloadError } from "../service/errors.js";
-import type { FinishedScanPageResult, FinishedScanResult, ScanService } from "../service/scan-service.js";
+import { InvalidRepositoryUrlError, OperationOverloadError, ScanSubmissionOverloadError } from "../service/errors.js";
+import { HTTP_MAX_BODY_BYTES } from "./http-limits.js";
+import type { FinishedScanPageResult, FinishedScanResult, ScanResult, ScanService } from "../service/scan-service.js";
 
 interface SubmitBody {
   repositoryUrl: string;
@@ -16,7 +17,9 @@ interface ScanQuery {
   cursor?: string;
 }
 
-function finishedResponse(app: FastifyInstance, scan: FinishedScanResult): Readable {
+export const FINISHED_RESPONSE_BUFFER_BYTES = 64 * 1024;
+
+export function finishedResponse(app: FastifyInstance, scan: FinishedScanResult): Readable {
   async function* chunks(): AsyncGenerator<string> {
     yield `{"scanId":${JSON.stringify(scan.scanId)},"status":"Finished","criticalVulnerabilities":[`;
     let first = true;
@@ -34,7 +37,10 @@ function finishedResponse(app: FastifyInstance, scan: FinishedScanResult): Reada
     }
     yield "]}";
   }
-  return Readable.from(chunks());
+  return Readable.from(chunks(), {
+    objectMode: false,
+    highWaterMark: FINISHED_RESPONSE_BUFFER_BYTES,
+  });
 }
 
 function isStreamedFinishedScan(
@@ -47,6 +53,7 @@ export function registerScanController(app: FastifyInstance, service: ScanServic
   app.post<{ Body: SubmitBody }>(
     "/api/scan",
     {
+      bodyLimit: 8 * 1024,
       schema: {
         body: {
           type: "object",
@@ -103,7 +110,15 @@ export function registerScanController(app: FastifyInstance, service: ScanServic
       const page = limit === undefined && cursor === undefined
         ? undefined
         : { ...(limit !== undefined ? { limit } : {}), ...(cursor !== undefined ? { cursor: String(cursor) } : {}) };
-      const scan = await service.getScan(request.params.scanId, page);
+      let scan: ScanResult | undefined;
+      try {
+        scan = await service.getScan(request.params.scanId, page, request.signal);
+      } catch (error) {
+        if (error instanceof OperationOverloadError) {
+          return reply.code(503).header("Retry-After", "1").send({ error: error.message });
+        }
+        throw error;
+      }
       if (!scan) return reply.code(404).send({ error: "scan not found" });
       if (scan.status === "Finished" && isStreamedFinishedScan(scan)) {
         return reply.type("application/json; charset=utf-8").send(finishedResponse(app, scan));

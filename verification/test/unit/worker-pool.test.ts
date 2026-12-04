@@ -38,6 +38,7 @@ test("bounds concurrency, drains queued work, starts idempotently, and stops gra
     },
   } as unknown as ScanLifecycle;
   const pipeline = {
+    async retryPendingFailures(): Promise<void> {},
     async run(job: ScanJob): Promise<void> {
       started.push(job.id);
       const control = deferred<void>();
@@ -73,7 +74,10 @@ test("polls an idle queue after a controlled 250 ms wait", async () => {
   const lifecycle = {
     async claimQueuedJob(): Promise<undefined> { claims += 1; return undefined; },
   } as unknown as ScanLifecycle;
-  const pipeline = { async run() { throw new Error("not used"); } } as unknown as ScanPipeline;
+  const pipeline = {
+    async retryPendingFailures() {},
+    async run() { throw new Error("not used"); },
+  } as unknown as ScanPipeline;
   const workers = new WorkerPool(
     1,
     lifecycle,
@@ -108,13 +112,49 @@ test("contains pipeline exceptions and restores the active count", async () => {
       return claims === 1 ? createJob({ id: "failing" }) : undefined;
     },
   } as unknown as ScanLifecycle;
-  const pipeline = { async run(): Promise<void> { throw new Error("pipeline escaped"); } } as unknown as ScanPipeline;
+  const pipeline = {
+    async retryPendingFailures() {},
+    async run(): Promise<void> { throw new Error("pipeline escaped"); },
+  } as unknown as ScanPipeline;
   const workers = new WorkerPool(1, lifecycle, pipeline, logger, available);
   workers.start();
   await waitUntil(() => logger.errors.some((entry) => entry.message === "worker could not complete job"));
   assert.equal(workers.activeCount, 0);
   assert.equal(logger.errors[0]?.fields?.scanId, "failing");
   await workers.stop();
+});
+
+test("retries pending failures before claiming more work", async () => {
+  const events: string[] = [];
+  const lifecycle = {
+    async claimQueuedJob(): Promise<undefined> {
+      events.push("claim");
+      return undefined;
+    },
+  } as unknown as ScanLifecycle;
+  const pipeline = {
+    async retryPendingFailures(): Promise<void> {
+      if (events.length === 0) {
+        events.push("retry-failed");
+        throw new Error("persistence unavailable");
+      }
+      events.push("retry-succeeded");
+    },
+    async run(): Promise<void> { throw new Error("not used"); },
+  } as unknown as ScanPipeline;
+  const workers = new WorkerPool(
+    1,
+    lifecycle,
+    pipeline,
+    silentLogger,
+    available,
+    async (milliseconds) => { events.push(`wait:${milliseconds}`); },
+  );
+
+  workers.start();
+  await waitUntil(() => events.includes("claim"));
+  await workers.stop();
+  assert.deepEqual(events.slice(0, 4), ["retry-failed", "wait:1000", "retry-succeeded", "claim"]);
 });
 
 test("aborts a worker waiting for scanner availability during stop", async () => {
@@ -128,7 +168,7 @@ test("aborts a worker waiting for scanner availability during stop", async () =>
     },
   };
   const lifecycle = {} as ScanLifecycle;
-  const pipeline = {} as ScanPipeline;
+  const pipeline = { async retryPendingFailures() {} } as unknown as ScanPipeline;
   const workers = new WorkerPool(1, lifecycle, pipeline, silentLogger, availability);
   workers.start();
   await waitUntil(() => waits === 1);

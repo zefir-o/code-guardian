@@ -266,6 +266,27 @@ test("contains primary Failed transition rejection, logs it, and cleans up once"
   assert.equal(harness.cleanupCount(), 1);
 });
 
+test("retries deferred failure persistence until it becomes durable", async () => {
+  let attempts = 0;
+  const harness = pipelineHarness({
+    async scan() { throw new Error("scanner failed"); },
+    async transitionStatus(_id, update) {
+      if (update.status === "Failed") {
+        attempts += 1;
+        if (attempts === 1) throw new Error("persistence unavailable");
+      }
+    },
+  });
+
+  await harness.pipeline.run(job);
+  assert.equal(attempts, 1);
+  await harness.pipeline.retryPendingFailures();
+  assert.equal(attempts, 2);
+  await harness.pipeline.retryPendingFailures();
+  assert.equal(attempts, 2, "a durable failure must leave the retry queue");
+  assert.deepEqual(harness.transitions.map(({ update }) => update.status), ["Failed", "Failed"]);
+});
+
 test("contains cleanup Failed transition rejection without publishing Finished", async () => {
   const harness = pipelineHarness({
     async cleanup() { throw new Error("permission denied"); },

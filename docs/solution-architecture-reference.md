@@ -199,7 +199,7 @@ wait for scanner availability -> atomically claim Queued as Scanning
   -> commit Finished + audit event
 ```
 
-Errors are classified by stage into stable codes such as `CLONE_TIMEOUT`, `CLONE_SIZE_EXCEEDED`, `SCAN_FAILED`, `REPORT_PROCESSING_FAILED`, `DISK_FULL`, and workspace failures. The pipeline attempts to persist `Failed` plus its audit event and logs if failure persistence itself fails. A cleanup failure can turn otherwise successful scan work into `WORKSPACE_CLEANUP_FAILED`. Mid-scan server failures are not automatically retried.
+Errors are classified by stage into stable codes such as `CLONE_TIMEOUT`, `CLONE_SIZE_EXCEEDED`, `SCAN_FAILED`, `REPORT_PROCESSING_FAILED`, `DISK_FULL`, and workspace failures. The pipeline attempts to persist `Failed` plus its audit event; if persistence fails, it retains the failure in a bounded worker-local retry set and workers retry it before claiming more work. Startup recovery still marks interrupted `Scanning` jobs as failed. A cleanup failure can turn otherwise successful scan work into `WORKSPACE_CLEANUP_FAILED`. Mid-scan server failures are not automatically retried.
 
 ## Persistence and API model
 
@@ -211,14 +211,15 @@ Prisma 7.10.1 uses the Better SQLite 3 adapter and `app/prisma/schema.prisma`; t
 | `vulnerabilities` | Findings linked to a job with cascade deletion; the domain currently exposes only CRITICAL rows. |
 | `job_events` | Durable state-transition audit history linked to a job. |
 
-`ScanUnitOfWork` makes job state and audit writes atomic. Finding insertion is separate batch persistence through `FindingStore`. Stable keyset pages use `(jobId, id)` ordering and the SQLite-specific window query in `sqlite-finding-page-query.ts`. These choices are why replacing the storage port is architecturally contained but PostgreSQL still requires real provider/schema/migration/dialect and concurrency work.
+`ScanUnitOfWork` makes job state and audit writes atomic. Finding insertion is separate batch persistence through `FindingStore`. Stable keyset pages use `(jobId, id)` ordering, a bounded one-row-lookahead SQLite query in `sqlite-finding-page-query.ts`, and cumulative byte accounting in `PrismaFindingStore`. These choices are why replacing the storage port is architecturally contained but PostgreSQL still requires real provider/schema/migration/dialect and concurrency work.
 
 ## Memory and streaming boundaries
 
 | Boundary | Current mechanism |
 | --- | --- |
 | Report input | File stream with 64 KiB default read chunks, parser/filter/streamer pipeline, and backpressure. |
-| Raw JSON | Default 1 MiB maximum per scalar and per individual vulnerability, checked before parser materialization. |
+| Raw JSON | Default 1 MiB maximum per scalar and per individual vulnerability, checked before parser materialization, plus a maximum container depth of 100. |
+| HTTP admission | At most 1,024 connections, one request per socket, a 16 KiB global body limit (8 KiB for REST submission), and bounded read-operation waiters with abort cancellation. |
 | Ingestion | At most 500 findings and 1 MiB retained-finding accounting per batch. |
 | Stored-result reads | Keyset pages limited to 500 findings and 1 MiB accounting. |
 | REST output | Internal pages streamed incrementally for full responses; explicit pages bounded. |

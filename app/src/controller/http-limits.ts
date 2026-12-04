@@ -1,0 +1,3 @@
+export const HTTP_MAX_CONNECTIONS = 1024;
+export const HTTP_MAX_BODY_BYTES = 16 * 1024;
+export const HTTP_LISTEN_BACKLOG = 10_000;

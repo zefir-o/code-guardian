@@ -284,6 +284,9 @@ describe("App", () => {
     expect(fetchMock).toHaveBeenCalledTimes(5);
     expect(screen.getByRole("alert")).toHaveTextContent("Status update failed: scan not found");
     expect(screen.getByRole("alert")).not.toHaveTextContent("Retrying");
+    expect(screen.getByText("Automatic status updates are paused. Use Retry to check for updates manually."))
+      .toHaveAttribute("aria-live", "polite");
+    expect(screen.queryByText("Checking for updates every two seconds.")).not.toBeInTheDocument();
 
     await advanceTime(20000);
     expect(fetchMock).toHaveBeenCalledTimes(5);
@@ -291,6 +294,8 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+    expect(screen.getByText("Checking for updates every two seconds.")).toBeInTheDocument();
+    expect(screen.queryByText(/Automatic status updates are paused/)).not.toBeInTheDocument();
     await advanceTime(1999);
     expect(fetchMock).toHaveBeenCalledTimes(5);
     await advanceTime(1);

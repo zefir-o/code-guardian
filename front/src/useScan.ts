@@ -232,6 +232,8 @@ export function useScan() {
     }));
   }, [selectedScanId]);
 
+  const pollingPaused = selectedScanId ? retryRequired[selectedScanId] ?? false : false;
+
   return {
     scans,
     selectedScan,
@@ -239,7 +241,8 @@ export function useScan() {
     findingError,
     submitting,
     loadingMore,
-    canRetry: !submissionError && (selectedScanId ? retryRequired[selectedScanId] ?? false : false),
+    pollingPaused,
+    canRetry: !submissionError && pollingPaused,
     startScan,
     selectScan,
     retryScan,

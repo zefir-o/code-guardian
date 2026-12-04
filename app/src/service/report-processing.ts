@@ -45,6 +45,11 @@ export class ReportProcessingService {
         continue;
       }
       const findingBytes = criticalVulnerabilitySizeBytes(finding);
+      if (findingBytes > this.maxBatchBytes) {
+        throw new Error(
+          `retained CRITICAL finding exceeds the ${this.maxBatchBytes}-byte batch budget (${findingBytes} bytes)`,
+        );
+      }
       if (batch.length > 0 && (batch.length >= this.batchSize || batchBytes + findingBytes > this.maxBatchBytes)) {
         await flush();
       }

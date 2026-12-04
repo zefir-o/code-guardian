@@ -1,6 +1,11 @@
 import type { ScanResponse } from "../types";
 
-export function ScanStatus({ scan }: { scan: ScanResponse }) {
+interface ScanStatusProps {
+  scan: ScanResponse;
+  pollingPaused: boolean;
+}
+
+export function ScanStatus({ scan, pollingPaused }: ScanStatusProps) {
   return (
     <>
       <div className="status-heading">
@@ -17,7 +22,11 @@ export function ScanStatus({ scan }: { scan: ScanResponse }) {
         Scan ID: <code>{scan.scanId}</code>
       </p>
       {(scan.status === "Queued" || scan.status === "Scanning") && (
-        <p className="hint" aria-live="polite">Checking for updates every two seconds.</p>
+        <p className="hint" aria-live="polite">
+          {pollingPaused
+            ? "Automatic status updates are paused. Use Retry to check for updates manually."
+            : "Checking for updates every two seconds."}
+        </p>
       )}
       {scan.status === "Failed" && (
         <p className="error" role="alert">

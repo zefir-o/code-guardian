@@ -51,12 +51,30 @@ export class PrismaFindingStore implements FindingStore {
       throw new Error("invalid finding cursor");
     }
     const rows = await this.pageQuery.execute(scanId, cursorId, limit, this.maxPageBytes);
-    const findings = rows.map(toFinding);
-    const pageBytes = findings.reduce((total, finding) => total + criticalVulnerabilitySizeBytes(finding), 0);
-    const last = rows.at(-1);
+    const findings: CriticalVulnerability[] = [];
+    let pageBytes = 0;
+    let stoppedEarly = false;
+    for (const row of rows) {
+      if (findings.length >= limit) {
+        stoppedEarly = true;
+        break;
+      }
+      const finding = toFinding(row);
+      const findingBytes = criticalVulnerabilitySizeBytes(finding);
+      if (findingBytes > this.maxPageBytes) {
+        throw new Error(`stored finding exceeds the ${this.maxPageBytes}-byte page budget (${findingBytes} bytes)`);
+      }
+      if (pageBytes + findingBytes > this.maxPageBytes) {
+        stoppedEarly = true;
+        break;
+      }
+      findings.push(finding);
+      pageBytes += findingBytes;
+    }
+    const last = findings.length > 0 ? rows[findings.length - 1] : undefined;
     return {
       findings,
-      ...((rows.length === limit || pageBytes >= this.maxPageBytes) && last
+      ...((findings.length === limit || stoppedEarly || pageBytes >= this.maxPageBytes) && last
         ? { nextCursor: String(last.id) }
         : {}),
     };

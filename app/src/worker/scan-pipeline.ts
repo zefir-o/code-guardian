@@ -45,6 +45,9 @@ function classifyFailure(error: unknown, stage: ScanStage, signal?: AbortSignal)
 }
 
 export class ScanPipeline {
+  private readonly pendingFailures = new Map<string, ScanFailure>();
+  private pendingFailureRetry: Promise<void> | undefined;
+
   constructor(
     private readonly lifecycle: ScanLifecycle,
     private readonly scanner: Scanner,
@@ -54,10 +57,28 @@ export class ScanPipeline {
     private readonly logger: Logger,
   ) {}
 
+  async retryPendingFailures(): Promise<void> {
+    const retry = this.pendingFailureRetry ?? this.retryPendingFailuresNow();
+    this.pendingFailureRetry = retry;
+    try {
+      await retry;
+    } finally {
+      if (this.pendingFailureRetry === retry) this.pendingFailureRetry = undefined;
+    }
+  }
+
+  private async retryPendingFailuresNow(): Promise<void> {
+    for (const [scanId, failure] of this.pendingFailures) {
+      await this.lifecycle.transitionStatus(scanId, { status: "Failed", failure });
+      this.pendingFailures.delete(scanId);
+    }
+  }
+
   private async persistFailure(scanId: string, failure: ScanFailure): Promise<void> {
     try {
       await this.lifecycle.transitionStatus(scanId, { status: "Failed", failure });
     } catch (error) {
+      this.pendingFailures.set(scanId, failure);
       this.logger.error("scan failure persistence failed", {
         scanId,
         errorCode: failure.code,

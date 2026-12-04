@@ -46,6 +46,7 @@ export class WorkerPool {
     const signal = this.controller.signal;
     while (this.running) {
       try {
+        await this.pipeline.retryPendingFailures();
         await this.availability.waitUntilAvailable(signal);
         if (signal.aborted) break;
         const job = await this.lifecycle.claimQueuedJob();
