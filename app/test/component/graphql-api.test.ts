@@ -4,7 +4,7 @@ import type { FastifyBaseLogger, FastifyInstance } from "fastify";
 import pino from "pino";
 
 import { buildHttpServer } from "../../src/controller/http-server.js";
-import { validateGithubRepositoryUrl } from "../../src/domain/repository-url.js";
+import { RepositoryUrlPolicy } from "../../src/domain/repository-url.js";
 import type { ScanJob } from "../../src/domain/scan.js";
 import { InvalidRepositoryUrlError, ScanSubmissionOverloadError } from "../../src/service/errors.js";
 import type { FindingStore } from "../../src/service/ports/finding-store.js";
@@ -251,10 +251,11 @@ test("GraphQL bounds repeated fragment DAG expansion and preserves valid results
 test("GraphQL submitScan maps immediate Queued submissions and applies shared repository validation", async (t) => {
   let received = "";
   let validationCalls = 0;
+  const repositoryUrls = new RepositoryUrlPolicy();
   const app = await graphqlServer(t, {
     async submitScan(repositoryUrl) {
       validationCalls += 1;
-      const validation = validateGithubRepositoryUrl(repositoryUrl);
+      const validation = repositoryUrls.validate(repositoryUrl);
       if ("error" in validation) throw new InvalidRepositoryUrlError(validation.error);
       received = validation.repositoryUrl;
       return { scanId: "scan-1", status: "Queued" };

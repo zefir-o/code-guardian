@@ -1,3 +1,7 @@
+import {
+  DEFAULT_REPOSITORY_URL_PATTERNS,
+  RepositoryUrlPolicy,
+} from "../domain/repository-url.js";
 import { sanitizeUrlForLog } from "../service/url-sanitizer.js";
 
 export type TrivyMode = "local" | "server";
@@ -12,6 +16,7 @@ export interface AppConfig {
   cloneTimeoutMs: number;
   cloneMaxBytes: number;
   reportMaxVulnerabilityBytes: number;
+  repositoryUrlPatterns: string[];
   trivyMode: TrivyMode;
   trivyServers: string[];
   trivyToken?: string;
@@ -59,6 +64,11 @@ function parseServers(value: string | undefined, errors: string[]): string[] {
   return [...new Set(servers)];
 }
 
+function parseRepositoryUrlPatterns(value: string | undefined): string[] {
+  if (value === undefined || value.trim() === "") return [...DEFAULT_REPOSITORY_URL_PATTERNS];
+  return [...new Set(value.split(",").map((entry) => entry.trim()).filter(Boolean))];
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const errors: string[] = [];
   const port = parseInteger(env.PORT, "PORT", 3000, 1, 65535, errors);
@@ -104,6 +114,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     1024 ** 3,
     errors,
   );
+  const repositoryUrlPatterns = parseRepositoryUrlPatterns(env.REPOSITORY_URL_PATTERNS);
+  try {
+    new RepositoryUrlPolicy(repositoryUrlPatterns);
+  } catch (error) {
+    errors.push(`REPOSITORY_URL_PATTERNS ${error instanceof Error ? error.message : String(error)}`);
+  }
   const trivyMode = env.TRIVY_MODE ?? "local";
   if (trivyMode !== "local" && trivyMode !== "server") {
     errors.push('TRIVY_MODE must be either "local" or "server"');
@@ -130,6 +146,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     cloneTimeoutMs,
     cloneMaxBytes,
     reportMaxVulnerabilityBytes,
+    repositoryUrlPatterns,
     trivyMode: trivyMode as TrivyMode,
     trivyServers,
     logLevel,

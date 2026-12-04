@@ -19,10 +19,12 @@ brief required versus what we decided.
 
 ## API contract
 
-- `POST /api/scan` — accepts only `https://github.com/...` URLs (WHATWG `URL`
-  parsing; no credentials-in-URL, no IP-literal hosts). Invalid input → 400.
-  Valid input → **202** with `{ "scanId": "<uuidv4>", "status": "Queued" }`.
-  Never blocks on cloning or scanning.
+- `POST /api/scan` — accepts HTTPS URLs matching `REPOSITORY_URL_PATTERNS`, whose
+  default `https://github.com/*/*` preserves the assignment's GitHub-only contract.
+  Patterns use exact hosts and literal or single-segment `*` path components
+  (WHATWG `URL` parsing; no credentials-in-URL, queries, fragments, or IP-literal
+  hosts). Invalid input → 400. Valid input → **202** with
+  `{ "scanId": "<uuidv4>", "status": "Queued" }`. Never blocks on cloning or scanning.
 - `GET /api/scan/:scanId` — unknown ID → **404** `{ "error": "..." }`.
   Status is exactly one of `Queued`, `Scanning`, `Finished`, `Failed`.
   `Failed` jobs carry an `error` message field. By default, `Finished` jobs
@@ -52,8 +54,8 @@ brief required versus what we decided.
 > ceremony. The worker pipeline composes clone → scan → read → filter → store
 > stages, while all external technologies sit behind ports and adapters.
 
-- `app/src/domain/` owns job/finding types, GitHub repository acceptance, and CRITICAL
-  validation/filtering. It has no outward dependencies.
+- `app/src/domain/` owns job/finding types, configurable repository acceptance, and
+  CRITICAL validation/filtering. It has no outward dependencies.
 - `app/src/service/` owns submission, queries, lifecycle, readiness, and report
   processing. `app/src/service/ports/` defines tool-independent APIs for jobs,
   findings, audit, transactions, scanner execution/availability, cloning,

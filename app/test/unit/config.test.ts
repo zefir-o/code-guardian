@@ -13,6 +13,7 @@ test("loads defaults without optional tokens", () => {
     cloneTimeoutMs: 300_000,
     cloneMaxBytes: 1024 ** 3,
     reportMaxVulnerabilityBytes: 1024 ** 2,
+    repositoryUrlPatterns: ["https://github.com/*/*"],
     trivyMode: "local",
     trivyServers: [],
     logLevel: "info",
@@ -20,7 +21,7 @@ test("loads defaults without optional tokens", () => {
   assert.equal(loadConfig({ PORT: "", SCAN_WORKERS: "  " }).port, 3000);
 });
 
-test("loads explicit values and deduplicates server URLs", () => {
+test("loads explicit values and deduplicates server and repository URL entries", () => {
   assert.deepEqual(loadConfig({
     PORT: "8080",
     SCAN_WORKERS: "4",
@@ -30,6 +31,7 @@ test("loads explicit values and deduplicates server URLs", () => {
     CLONE_TIMEOUT_MS: "600000",
     CLONE_MAX_BYTES: "2097152",
     REPORT_MAX_VULNERABILITY_BYTES: "1048576",
+    REPOSITORY_URL_PATTERNS: " https://github.com/*,https://git.example.com/team/*,https://github.com/* ",
     TRIVY_MODE: "server",
     TRIVY_SERVERS: " http://one:4954,https://two:4954,http://one:4954 ",
     API_TOKEN: "api-secret",
@@ -44,12 +46,27 @@ test("loads explicit values and deduplicates server URLs", () => {
     cloneTimeoutMs: 600_000,
     cloneMaxBytes: 2 * 1024 ** 2,
     reportMaxVulnerabilityBytes: 1024 ** 2,
+    repositoryUrlPatterns: ["https://github.com/*", "https://git.example.com/team/*"],
     trivyMode: "server",
     trivyServers: ["http://one:4954", "https://two:4954"],
     apiToken: "api-secret",
     trivyToken: "trivy-secret",
     logLevel: "debug",
   });
+});
+
+test("rejects invalid repository URL patterns without exposing credentials", () => {
+  assert.throws(
+    () => loadConfig({ REPOSITORY_URL_PATTERNS: "https://user:config-password@github.com/*/*" }),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /REPOSITORY_URL_PATTERNS entries must not contain credentials/);
+      assert.doesNotMatch(error.message, /config-password/);
+      return true;
+    },
+  );
+  assert.throws(() => loadConfig({ REPOSITORY_URL_PATTERNS: " , " }), /at least one entry is required/);
+  assert.throws(() => loadConfig({ REPOSITORY_URL_PATTERNS: "http://github.com/*/*" }), /must use https/);
 });
 
 test("accepts all supported log levels", () => {

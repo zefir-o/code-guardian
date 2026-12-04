@@ -1,4 +1,4 @@
-import { validateGithubRepositoryUrl } from "../domain/repository-url.js";
+import { RepositoryUrlPolicy } from "../domain/repository-url.js";
 import type { CriticalVulnerability, ScanErrorCode, ScanStatus } from "../domain/scan.js";
 import { InvalidRepositoryUrlError } from "./errors.js";
 import { OperationGate } from "./operation-gate.js";
@@ -56,10 +56,11 @@ export class ScanService {
     generateId: IdGenerator,
     private readonly readOperations = new OperationGate(16),
     private readonly submissions = new ScanSubmissionBatcher(unitOfWork, generateId, logger),
+    private readonly repositoryUrls = new RepositoryUrlPolicy(),
   ) {}
 
   async submitScan(repositoryUrl: string): Promise<ScanSubmission> {
-    const validation = validateGithubRepositoryUrl(repositoryUrl);
+    const validation = this.repositoryUrls.validate(repositoryUrl);
     if ("error" in validation) throw new InvalidRepositoryUrlError(validation.error);
     return this.submissions.submit(validation.repositoryUrl);
   }

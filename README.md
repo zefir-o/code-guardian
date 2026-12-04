@@ -318,16 +318,19 @@ When `API_TOKEN` is set, every endpoint except `GET /health` requires `Authoriza
 | `CLONE_TIMEOUT_MS` | `300000` | Clone deadline in milliseconds, from 1,000 to 86,400,000. |
 | `CLONE_MAX_BYTES` | `1073741824` | Maximum observed clone size in bytes (1 GiB), from 1 MiB to 1 TiB; includes `.git`. |
 | `REPORT_MAX_VULNERABILITY_BYTES` | `1048576` | Maximum raw JSON bytes per vulnerability (1 MiB), from 1 byte to 1 GiB; enforced before parsing. |
+| `REPOSITORY_URL_PATTERNS` | `https://github.com/*/*` | Comma-separated HTTPS host/path allowlist patterns for submitted repositories. |
 | `TRIVY_MODE` | `local` | `local` or `server`. |
 | `TRIVY_SERVERS` | empty | Comma-separated HTTP(S) Trivy server URLs; required in server mode. |
 | `TRIVY_TOKEN` | unset | Token passed to the Trivy client through its environment, never through command-line arguments. |
 | `LOG_LEVEL` | `info` | Pino level: `fatal`, `error`, `warn`, `info`, `debug`, `trace`, or `silent`. |
 
+Repository URL patterns must be absolute HTTPS URLs with exact hosts; optional ports are supported. A `*` occupies a complete path segment and matches exactly one non-empty segment, while other segments match literally and case-sensitively. One trailing slash is optional. For example, `https://github.com/*` accepts `https://github.com/OWASP` but not a repository below it, while `https://git.example.com/team/*` accepts only repositories directly below `team`. Multiple patterns allow different hosts or path shapes, such as `REPOSITORY_URL_PATTERNS='https://github.com/*/*,https://git.example.com/*'`. Host wildcards, partial-segment wildcards, IP-literal hosts, credentials, queries, and fragments are rejected. Submitted URLs must still satisfy the 2,048-character API limit.
+
 Invalid configuration stops startup with a descriptive error. Logs are structured JSON on stdout and include `scanId` for scan work.
 
 ## Processing and architecture
 
-- `app/src/domain/`: job and finding types, GitHub repository acceptance, and CRITICAL validation/filtering policy.
+- `app/src/domain/`: job and finding types, configurable repository acceptance, and CRITICAL validation/filtering policy.
 - `app/src/service/`: transport-independent submission, query, lifecycle, readiness, and report-processing use cases.
 - `app/src/service/ports/`: tool-independent APIs for jobs, findings, audit, transactions, scanning, availability, cloning, workspaces, report reading, web lifecycle, logging, and ID generation.
 - `app/src/worker/`: bounded generic worker pool and pipeline orchestration using service contracts.

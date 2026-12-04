@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { loadConfig } from "./config/env.js";
 import { FastifyWebServer } from "./controller/http-server.js";
+import { RepositoryUrlPolicy } from "./domain/repository-url.js";
 import { NodeWorkspaceManager } from "./infrastructure/filesystem/node-workspace-manager.js";
 import { GitRepositoryCloner } from "./infrastructure/git/git-repository-cloner.js";
 import { createPinoLogger, PinoLogger } from "./infrastructure/logging/pino-logger.js";
@@ -125,6 +126,7 @@ export async function main(): Promise<void> {
       randomUUID,
       new OperationGate(config.apiConcurrency),
       submissions,
+      new RepositoryUrlPolicy(config.repositoryUrlPatterns),
     );
     const reportReader = new StreamJsonReportReader(config.reportMaxVulnerabilityBytes);
     const reports = new ReportProcessingService(reportReader, findings, logger);

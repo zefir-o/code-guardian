@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { RepositoryUrlPolicy } from "../../src/domain/repository-url.js";
 import { ReadinessService } from "../../src/service/readiness-service.js";
 import { InvalidRepositoryUrlError } from "../../src/service/errors.js";
 import { ScanService } from "../../src/service/scan-service.js";
@@ -39,7 +40,7 @@ const unusedUnitOfWork: ScanUnitOfWork = {
   async run(): Promise<never> { throw new Error("unexpected transaction"); },
 };
 
-test("submits a normalized repository in one job/audit transaction", async () => {
+test("submits a configured repository in one job/audit transaction", async () => {
   const auditEvents: AuditEventInput[] = [];
   let createInput: unknown;
   let generateCount = 0;
@@ -59,16 +60,19 @@ test("submits a normalized repository in one job/audit transaction", async () =>
     unitOfWork,
     silentLogger,
     () => { generateCount += 1; return "generated-id"; },
+    undefined,
+    undefined,
+    new RepositoryUrlPolicy(["https://git.example.com/team/*"]),
   );
 
   assert.deepEqual(
-    await service.submitScan("https://github.com/OWASP/NodeGoat"),
+    await service.submitScan("https://git.example.com/team/project"),
     { scanId: "generated-id", status: "Queued" },
   );
   assert.equal(generateCount, 1);
   assert.deepEqual(createInput, {
     id: "generated-id",
-    repositoryUrl: "https://github.com/OWASP/NodeGoat",
+    repositoryUrl: "https://git.example.com/team/project",
   });
   assert.deepEqual(auditEvents, [{ scanId: "generated-id", status: "Queued" }]);
 });
