@@ -67,9 +67,25 @@ test("benchmark resource samples deduplicate and database contains no job tables
     effectiveLimit: 200_000_000n,
     accountingStatus: "available" as const,
   };
+  await store.client.$executeRaw`
+    INSERT INTO "benchmark_resource_samples"
+      (
+        "runId", "containerId", "timestamp", "elapsedMs", "serviceRssBytes",
+        "cgroupCurrentBytes", "cgroupPeakBytes", "configuredLimit", "effectiveLimit", "accountingStatus"
+      )
+    VALUES
+      (
+        ${"run-a"}, ${sample.containerId}, ${sample.timestamp.getTime()}, ${sample.elapsedMs}, ${sample.serviceRssBytes},
+        ${sample.cgroupCurrentBytes}, ${sample.cgroupPeakBytes}, ${sample.configuredLimit}, ${sample.effectiveLimit}, ${sample.accountingStatus}
+      )
+  `;
   await store.recordResourceSamples("run-a", [sample]);
   await store.recordResourceSamples("run-a", [sample]);
-  assert.equal(await store.client.benchmarkResourceSample.count(), 1);
+  assert.equal(await store.client.benchmarkResourceSample.count(), 1, "Prisma 6 timestamps must retain their upsert identity");
+  const timestampStorage = await store.client.$queryRaw<Array<{ storage: string }>>`
+    SELECT typeof("timestamp") AS "storage" FROM "benchmark_resource_samples"
+  `;
+  assert.equal(timestampStorage[0]?.storage, "integer");
   const persisted = await store.client.benchmarkResourceSample.findFirstOrThrow();
   assert.equal(persisted.cgroupPeakBytes, 150_000_000n);
 

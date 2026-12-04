@@ -1,7 +1,7 @@
 import { Prisma, type Vulnerability } from "../../generated/prisma/client.js";
 import { CRITICAL_VULNERABILITY_OVERHEAD_BYTES } from "../../domain/critical-vulnerability.js";
 import type { FindingPageQuery } from "./finding-page-query.js";
-import type { PrismaStoreClient } from "./prisma-store-client.js";
+import { runStoreOperation, type PrismaStoreClient } from "./prisma-store-client.js";
 
 export class SqliteFindingPageQuery implements FindingPageQuery {
   constructor(private readonly prisma: PrismaStoreClient) {}
@@ -13,7 +13,9 @@ export class SqliteFindingPageQuery implements FindingPageQuery {
     maxPageBytes: number,
   ): Promise<Vulnerability[]> {
     const cursorPredicate = cursor === undefined ? Prisma.empty : Prisma.sql`AND "id" > ${cursor}`;
-    return this.prisma.$queryRaw<Vulnerability[]>`
+    return runStoreOperation(
+      this.prisma,
+      (client) => client.$queryRaw<Vulnerability[]>`
       WITH "candidates" AS (
         SELECT
           "id", "jobId", "VulnerabilityID", "PkgName", "InstalledVersion", "FixedVersion", "Title", "Severity",
@@ -43,6 +45,7 @@ export class SqliteFindingPageQuery implements FindingPageQuery {
       WHERE "previousBytes" < ${maxPageBytes}
       ORDER BY "id" ASC
       LIMIT ${limit}
-    `;
+    `,
+    );
   }
 }

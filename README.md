@@ -2,7 +2,7 @@
 
 Code Guardian is an asynchronous Node.js/TypeScript backend that clones GitHub repositories, runs Trivy, streams the JSON report, and stores only `CRITICAL` vulnerabilities. It uses Fastify for HTTP, SQLite through Prisma for durable jobs and findings, and `stream-json` for bounded-memory report processing.
 
-**Documentation:** [Getting Started](docs/getting-started.md) · [Solution Architecture and Design Decisions](docs/solution-architecture.md)
+**Documentation:** [Getting Started](docs/getting-started.md) · [Architecture Overview](docs/solution-architecture.md) · [C4 Diagrams](docs/c4-architecture.md) · [Technical Reference](docs/solution-architecture-reference.md)
 
 ## Requirements
 
@@ -28,7 +28,7 @@ trivy --version
 npm start
 ```
 
-The server listens on `0.0.0.0:3000` by default. Prisma applies the committed migration to `app/data/code-guardian.db`; the `app/data/` directory is local runtime state and is not committed.
+The server listens on `0.0.0.0:3000` by default. Prisma applies the committed migration to `app/data/code-guardian.db`; the `app/data/` directory is local runtime state and is not committed. Set `CODE_GUARDIAN_DATABASE_URL` to use another SQLite file for both migrations and the running service. Relative `file:` paths are resolved from the application package directory, independently of the process working directory.
 
 For development with automatic reloads from `app/`:
 
@@ -83,7 +83,7 @@ The Compose application uses:
 
 - `mem_limit: 200000000` and `memswap_limit: 200000000` (no swap);
 - `SCAN_WORKERS=1` and `API_CONCURRENCY=16`;
-- `NODE_OPTIONS=--max-old-space-size=64`;
+- `NODE_OPTIONS=--max-old-space-size=64 --max-semi-space-size=1`;
 - `TRIVY_SKIP_DB_UPDATE=true` and `TRIVY_SKIP_JAVA_DB_UPDATE=true` because the databases are already in the image.
 
 The numeric value is intentional: Compose `200m` means 200 MiB (209,715,200 bytes), whereas this configuration requests exactly 200,000,000 bytes. On the measured 4,096-byte-page WSL kernel, the effective cgroup limit is **199,999,488 bytes** after page alignment. The harness verifies both Docker's exact configured values and the effective limit.
@@ -108,7 +108,7 @@ APP_WORKSPACE_SOURCE=/srv/code-guardian/workspace \
 docker compose up -d app
 ```
 
-Mount the **whole** data directory, not only `code-guardian.db`, so SQLite WAL/shared-memory sidecars remain beside the database. Both host directories must already exist and be writable by container UID 1000; startup or scan preparation fails visibly instead of switching to image-local storage. The application and workspace directories may be on different filesystems. Provision any capacity-limited workspace device, filesystem, or quota outside Compose, then pass its writable directory through `APP_WORKSPACE_SOURCE`; Compose does not impose a portable byte limit on a named volume or bind mount.
+Mount the **whole** data directory, not only `code-guardian.db`, so SQLite WAL/shared-memory sidecars remain beside the database. The default database URL is `file:/app/data/code-guardian.db` in the container, so the file is created directly on this host bind mount. To use another filename on the same mount, set `CODE_GUARDIAN_DATABASE_URL=file:/app/data/<filename>.db`; migrations and the application will select that same file. Both host directories must already exist and be writable by container UID 1000; startup or scan preparation fails visibly instead of switching to image-local storage. The application and workspace directories may be on different filesystems. Provision any capacity-limited workspace device, filesystem, or quota outside Compose, then pass its writable directory through `APP_WORKSPACE_SOURCE`; Compose does not impose a portable byte limit on a named volume or bind mount.
 
 `docker compose down` preserves named volumes. `docker compose down --volumes` deliberately deletes the application's named data and workspace volumes along with other project volumes, so use it only when that history is disposable. Persistent workspace contents can be inspected or cleared independently after abnormal container loss without touching the database volume.
 
@@ -325,6 +325,7 @@ When `API_TOKEN` is set, every endpoint except `GET /health` requires `Authoriza
 | `TRIVY_SERVERS` | empty | Comma-separated HTTP(S) Trivy server URLs; required in server mode. |
 | `TRIVY_TOKEN` | unset | Token passed to the Trivy client through its environment, never through command-line arguments. |
 | `LOG_LEVEL` | `info` | Pino level: `fatal`, `error`, `warn`, `info`, `debug`, `trace`, or `silent`. |
+| `CODE_GUARDIAN_DATABASE_URL` | `file:./data/code-guardian.db` | SQLite file used by both Prisma migrations and the application; relative paths resolve from the application package directory. |
 
 Repository URL patterns must be absolute HTTPS URLs with exact hosts; optional ports are supported. A `*` occupies a complete path segment and matches exactly one non-empty segment, while other segments match literally and case-sensitively. One trailing slash is optional. For example, `https://github.com/*` accepts `https://github.com/OWASP` but not a repository below it, while `https://git.example.com/team/*` accepts only repositories directly below `team`. Multiple patterns allow different hosts or path shapes, such as `REPOSITORY_URL_PATTERNS='https://github.com/*/*,https://git.example.com/*'`. Host wildcards, partial-segment wildcards, IP-literal hosts, credentials, queries, and fragments are rejected. Submitted URLs must still satisfy the 2,048-character API limit.
 
@@ -559,18 +560,18 @@ Each `npm test` includes that package's test type-checking. The tests use Node.j
 
 Unit and component tests use typed mocks or fakes only at external boundaries such as processes, clocks, network, persistence, and workspace ports. They also exercise the real streaming parser, Fastify injection, and disposable SQLite databases built with the committed migrations. Routine tests do not open network ports, invoke real Git or Trivy processes, or read or modify the configured application database. Temporary fixtures and workspaces are removed after each run.
 
-The memory regression generates 10,001 mixed-severity findings across multiple results, including ignored payload and enough large retained CRITICAL fields to exceed the child's old-space allowance if batches were count-bounded only. A constrained child uses the production reader and processing service with `--max-old-space-size=64`. The parent requires exactly 2,501 CRITICAL findings, batches of at most 500 findings and 1 MiB, sampled heap usage of at most 48 MiB, and maximum RSS of at most 192 MiB. It reports the measured values and fails on incorrect counts, missing metrics, OOM, non-zero exit, or budget excess. The mock store retains counters and measurements, never an expected-findings array.
+The memory regression generates 10,001 mixed-severity findings across multiple results, including ignored payload and enough large retained CRITICAL fields to exceed the child's old-space allowance if batches were count-bounded only. A constrained child uses the production reader, processing service, and real Prisma/SQLite finding store with `--max-old-space-size=64 --max-semi-space-size=1`. The parent requires exactly 2,501 CRITICAL findings, batches of at most 500 findings and 1 MiB, sampled heap usage of at most 48 MiB, and maximum RSS of at most 192 MiB. It reports the measured values and fails on incorrect counts, missing metrics, OOM, non-zero exit, or budget excess. A measuring decorator retains only counters and numeric measurements, never an expected-findings array; the migration-built temporary database is deleted afterward.
 
 This routine regression supplements rather than replaces the WSL whole-container acceptance checks. The 525 MiB fixture, real GitHub/Trivy scans, server pool, OOM negative control, low-disk behavior, and cgroup limits remain acceptance-only workloads; process-local memory budgets are not whole-container compliance evidence.
 
 ## 500 MiB memory self-test
 
-Generate a deterministic Trivy-shaped report (525 MiB in this example), then run the built report-processing path from `app/` with a 150 MiB old-space limit:
+Generate a deterministic Trivy-shaped report (525 MiB in this example), then run the built report-processing path from `app/` with the assignment's 150 MiB old-space limit and the constrained runtime's 1 MiB semi-space setting:
 
 ```sh
 cd app
 npm run generate-fixture -- tmp/trivy-fixture.json 525
-node --max-old-space-size=150 dist/index.js --self-test tmp/trivy-fixture.json
+node --max-old-space-size=150 --max-semi-space-size=1 dist/index.js --self-test tmp/trivy-fixture.json
 ```
 
 The generator streams its output to disk. The self-test uses the production `StreamJsonReportReader` and `ReportProcessingService`, creates a Finished job with the stored findings, and compares parsed and persisted totals using `FindingStore.count()` rather than loading findings. It logs finding counts and `process.memoryUsage()`.

@@ -116,7 +116,7 @@ Generate a large fixture and run the post-build memory check from `app/` with:
 
 ```sh
 npm run generate-fixture -- tmp/trivy-fixture.json 525
-node --max-old-space-size=150 dist/index.js --self-test tmp/trivy-fixture.json
+node --max-old-space-size=150 --max-semi-space-size=1 dist/index.js --self-test tmp/trivy-fixture.json
 ```
 
 The self-test creates a Finished job in an isolated temporary SQLite database, removes it afterward, and logs finding counts and memory usage.
@@ -146,7 +146,7 @@ From `bench/`, run the independent benchmark suite with `npm test` and its stric
 
 Use `node:test`, `node:assert/strict`, and typed mocks/fakes at subprocess, clock, network, persistence, workspace, and service-port boundaries. Exercise real domain/service policy and orchestration; use real streaming-parser I/O, Fastify injection, and migration-built disposable SQLite databases where component behavior matters. Restore globals and fake clocks after each test. Routine tests must not open listening ports, invoke real Git/Trivy, touch the configured development database, retain whole expected-finding collections, or leave temporary state.
 
-The routine memory regression streams 10,001 mixed-severity findings with ignored payloads and large retained CRITICAL fields through production report processing in a `--max-old-space-size=64` child. It requires exactly 2,501 CRITICAL findings, writes no batch over 500 findings or 1 MiB, reports peak sampled heap and maximum RSS, and enforces 48 MiB sampled-heap and 192 MiB RSS budgets. Incorrect counts, missing metrics, OOM, non-zero exits, and budget excess fail the test.
+The routine memory regression streams 10,001 mixed-severity findings with ignored payloads and large retained CRITICAL fields through production report processing and the real Prisma/SQLite finding store in a `--max-old-space-size=64 --max-semi-space-size=1` child. It requires exactly 2,501 CRITICAL findings, writes no batch over 500 findings or 1 MiB, reports peak sampled heap and maximum RSS, and enforces 48 MiB sampled-heap and 192 MiB RSS budgets. Incorrect counts, missing metrics, OOM, non-zero exits, and budget excess fail the test.
 
 The README-documented 525 MiB fixture self-test and WSL behavioral checks remain required acceptance layers. Through WSL Ubuntu, `bash app/scripts/memory/verify-wsl.sh all` runs the missing-accounting and OOM negative controls, simultaneous 10K GET/POST workloads with an external client, a 525 MiB fixture, two real local scans, two server-mode scans, scanner failure, a real 1 MiB clone-cap failure, and low-disk behavior under Compose's configured `mem_limit: 200000000` with swap disabled. The harness validates Docker's configured values and the kernel's page-aligned effective limit, records whole-container peak/headroom and Trivy's observed `VmHWM`, and rejects missing accounting, OOM, or any peak above the effective limit; the routine process-local memory regression and final Node RSS are not whole-container acceptance evidence. The separate `large-scan` command runs one real VS Code scan and is intentionally excluded from `all`; current results are documented as high-risk evidence rather than assumed passing compliance.
 

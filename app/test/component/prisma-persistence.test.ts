@@ -1,17 +1,21 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { stat } from "node:fs/promises";
-import { dirname } from "node:path";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 import { PrismaAuditTrail } from "../../src/infrastructure/persistence/prisma-audit-trail.js";
 import { PrismaFindingStore } from "../../src/infrastructure/persistence/prisma-finding-store.js";
 import { PrismaJobStore } from "../../src/infrastructure/persistence/prisma-job-store.js";
 import { PrismaUnitOfWork } from "../../src/infrastructure/persistence/prisma-unit-of-work.js";
+import { createPrismaClient, resolveApplicationDatabaseUrl } from "../../src/infrastructure/persistence/create-prisma-client.js";
 import { SqliteFindingPageQuery } from "../../src/infrastructure/persistence/sqlite-finding-page-query.js";
 import { criticalVulnerabilitySizeBytes } from "../../src/domain/critical-vulnerability.js";
 import { withTemporarySqliteDatabase } from "../../src/infrastructure/persistence/temporary-sqlite-database.js";
 import { ScanLifecycle } from "../../src/service/scan-lifecycle.js";
-import { createFinding, silentLogger } from "../helpers/factories.js";
+import { createFinding, deferred, silentLogger } from "../helpers/factories.js";
+import { temporaryDirectory } from "../helpers/temporary-directory.js";
 
 test("Prisma stores preserve job, finding, audit, transaction, and recovery behavior", async () => {
   const databaseFile = await withTemporarySqliteDatabase(silentLogger, async (prisma) => {
@@ -29,6 +33,10 @@ test("Prisma stores preserve job, finding, audit, transaction, and recovery beha
     const first = await jobs.createJob({ id: "first", repositoryUrl: "https://github.com/one/repo" });
     await jobs.createJob({ id: "second", repositoryUrl: "https://github.com/two/repo" });
     assert.equal(first.status, "Queued");
+    const timestampStorage = await prisma.$queryRaw<Array<{ storage: string }>>`
+      SELECT typeof("createdAt") AS "storage" FROM "jobs" WHERE "id" = ${"first"}
+    `;
+    assert.equal(timestampStorage[0]?.storage, "integer", "Prisma 6 timestamp representation must remain compatible");
     assert.equal(first.errorCode, null);
     assert.equal(await jobs.getJob("missing"), undefined);
     assert.equal(await jobs.countQueued(), 2);
@@ -117,4 +125,80 @@ test("Prisma stores preserve job, finding, audit, transaction, and recovery beha
 
   await assert.rejects(stat(databaseFile), { code: "ENOENT" });
   await assert.rejects(stat(dirname(databaseFile)), { code: "ENOENT" });
+});
+
+test("root finding writes cannot join and roll back with an unrelated unit of work", async () => {
+  await withTemporarySqliteDatabase(silentLogger, async (prisma) => {
+    const jobs = new PrismaJobStore(prisma);
+    const findings = new PrismaFindingStore(prisma, new SqliteFindingPageQuery(prisma));
+    const unitOfWork = new PrismaUnitOfWork(prisma);
+    await jobs.createJob({ id: "finding-owner", repositoryUrl: "https://github.com/one/repo" });
+
+    const transactionStarted = deferred<void>();
+    const releaseTransaction = deferred<void>();
+    const rolledBack = unitOfWork.run(async ({ jobs: transactionJobs }) => {
+      await transactionJobs.createJob({ id: "rolled-back", repositoryUrl: "https://github.com/two/repo" });
+      transactionStarted.resolve();
+      await releaseTransaction.promise;
+      throw new Error("rollback unrelated work");
+    });
+    await transactionStarted.promise;
+
+    let appendCompleted = false;
+    const appended = findings.appendBatch("finding-owner", [createFinding()]).then(() => {
+      appendCompleted = true;
+    });
+    await new Promise<void>((resolveImmediate) => setImmediate(resolveImmediate));
+    assert.equal(appendCompleted, false, "the root write must wait for the open transaction");
+
+    releaseTransaction.resolve();
+    await assert.rejects(rolledBack, /rollback unrelated work/);
+    await appended;
+    assert.equal(await findings.count("finding-owner"), 1, "the acknowledged finding must survive rollback");
+    assert.equal(await jobs.getJob("rolled-back"), undefined);
+  });
+});
+
+test("Prisma CLI and runtime database selectors resolve consistently", async (t) => {
+  const directory = await temporaryDirectory(t, "code-guardian-database-url-");
+  const databaseFile = resolve(directory, "configured.db").replaceAll("\\", "/");
+  const previousDatabaseUrl = process.env.CODE_GUARDIAN_DATABASE_URL;
+  process.env.CODE_GUARDIAN_DATABASE_URL = `file:${databaseFile}`;
+  t.after(() => {
+    if (previousDatabaseUrl === undefined) {
+      delete process.env.CODE_GUARDIAN_DATABASE_URL;
+    } else {
+      process.env.CODE_GUARDIAN_DATABASE_URL = previousDatabaseUrl;
+    }
+  });
+
+  const applicationRoot = fileURLToPath(new URL("../../", import.meta.url));
+  const migration = spawnSync(process.execPath, [
+    resolve(applicationRoot, "node_modules/prisma/build/index.js"),
+    "migrate",
+    "deploy",
+  ], {
+    cwd: applicationRoot,
+    env: { ...process.env, CODE_GUARDIAN_DATABASE_URL: `file:${databaseFile}` },
+    encoding: "utf8",
+  });
+  assert.equal(migration.status, 0, `${migration.stdout}\n${migration.stderr}`);
+
+  const prisma = createPrismaClient();
+  try {
+    const databases = await prisma.$queryRaw<Array<{ name: string; file: string }>>`PRAGMA database_list`;
+    const mainDatabase = databases.find((database) => database.name === "main")?.file;
+    assert.equal(mainDatabase?.replaceAll("\\", "/"), databaseFile);
+    assert.equal(await prisma.job.count(), 0, "the runtime must read the database migrated through the CLI");
+  } finally {
+    await prisma.$disconnect();
+  }
+
+  const packageRelative = resolveApplicationDatabaseUrl("file:./data/code-guardian.db");
+  const expected = `file:${resolve(applicationRoot, "data/code-guardian.db").replaceAll("\\", "/")}`;
+  assert.equal(packageRelative, expected, "relative paths must not depend on process.cwd()");
+  assert.equal(resolveApplicationDatabaseUrl(), `file:${databaseFile}`);
+  assert.throws(() => resolveApplicationDatabaseUrl("postgres://localhost/jobs"), /must start with file:/);
+  assert.throws(() => resolveApplicationDatabaseUrl("file:"), /must name a SQLite file/);
+  assert.throws(() => resolveApplicationDatabaseUrl("file:jobs.db?mode=rw"), /without query parameters/);
 });

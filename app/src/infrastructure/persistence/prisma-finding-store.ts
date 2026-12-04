@@ -3,7 +3,7 @@ import { criticalVulnerabilitySizeBytes } from "../../domain/critical-vulnerabil
 import type { CriticalVulnerability } from "../../domain/scan.js";
 import type { FindingPage, FindingStore } from "../../service/ports/finding-store.js";
 import type { FindingPageQuery } from "./finding-page-query.js";
-import type { PrismaStoreClient } from "./prisma-store-client.js";
+import { runStoreOperation, type PrismaStoreClient } from "./prisma-store-client.js";
 import { releasePrismaDebugHistory } from "./release-prisma-debug-history.js";
 
 const BATCH_SIZE = 500;
@@ -35,9 +35,9 @@ export class PrismaFindingStore implements FindingStore {
     for (let offset = 0; offset < findings.length; offset += BATCH_SIZE) {
       const batch = findings.slice(offset, offset + BATCH_SIZE);
       try {
-        await this.prisma.vulnerability.createMany({
+        await runStoreOperation(this.prisma, (client) => client.vulnerability.createMany({
           data: batch.map((finding) => ({ jobId: scanId, ...finding })),
-        });
+        }));
       } finally {
         releasePrismaDebugHistory();
       }
@@ -63,6 +63,9 @@ export class PrismaFindingStore implements FindingStore {
   }
 
   async count(scanId: string): Promise<number> {
-    return this.prisma.vulnerability.count({ where: { jobId: scanId } });
+    return runStoreOperation(
+      this.prisma,
+      (client) => client.vulnerability.count({ where: { jobId: scanId } }),
+    );
   }
 }

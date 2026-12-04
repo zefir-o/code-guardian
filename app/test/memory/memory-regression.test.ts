@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { createRequire } from "node:module";
+import { spawn, spawnSync } from "node:child_process";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 
 import { EXPECTED_MEMORY_CRITICAL } from "./report-generator.js";
 import { temporaryDirectory } from "../helpers/temporary-directory.js";
@@ -62,14 +62,54 @@ export function validateMemoryOutcome(outcome: ProcessOutcome): MemoryMetrics {
   return metrics;
 }
 
-async function runWorkload(reportPath: string): Promise<ProcessOutcome> {
-  const require = createRequire(import.meta.url);
+async function compileMemoryWorkload(t: TestContext): Promise<string> {
+  const applicationRoot = fileURLToPath(new URL("../../", import.meta.url));
+  const temporaryRoot = join(applicationRoot, "tmp");
+  await mkdir(temporaryRoot, { recursive: true });
+  const directory = await mkdtemp(join(temporaryRoot, "memory-regression-"));
+  t.after(async () => {
+    await rm(directory, { recursive: true, force: true });
+  });
+  const configuration = {
+    compilerOptions: {
+      target: "ES2022",
+      lib: ["ES2022"],
+      module: "NodeNext",
+      moduleResolution: "NodeNext",
+      rootDir: applicationRoot,
+      outDir: directory,
+      strict: true,
+      noUncheckedIndexedAccess: true,
+      esModuleInterop: true,
+      skipLibCheck: true,
+      types: ["node"],
+    },
+    include: [
+      join(applicationRoot, "src/**/*.ts"),
+      join(applicationRoot, "test/memory/memory-workload.ts"),
+      join(applicationRoot, "test/memory/report-generator.ts"),
+      join(applicationRoot, "test/helpers/factories.ts"),
+    ],
+  };
+  const configurationPath = join(directory, "tsconfig.json");
+  await writeFile(configurationPath, JSON.stringify(configuration), "utf8");
+  const compilation = spawnSync(process.execPath, [
+    resolve(applicationRoot, "node_modules/typescript/bin/tsc"),
+    "-p",
+    configurationPath,
+  ], { cwd: applicationRoot, encoding: "utf8" });
+  assert.equal(compilation.status, 0, `${compilation.stdout}\n${compilation.stderr}`);
+  return join(directory, "test/memory/memory-workload.js");
+}
+
+async function runWorkload(workloadPath: string, reportPath: string): Promise<ProcessOutcome> {
   const child = spawn(process.execPath, [
     "--max-old-space-size=64",
-    require.resolve("tsx/cli"),
-    fileURLToPath(new URL("./memory-workload.ts", import.meta.url)),
+    "--max-semi-space-size=1",
+    workloadPath,
     reportPath,
   ], {
+    cwd: fileURLToPath(new URL("../../", import.meta.url)),
     shell: false,
     windowsHide: true,
     stdio: ["ignore", "pipe", "pipe"],
@@ -90,7 +130,8 @@ async function runWorkload(reportPath: string): Promise<ProcessOutcome> {
 
 test("streams 10,001 findings within the declared memory budgets", { timeout: 120_000 }, async (t) => {
   const directory = await temporaryDirectory(t, "code-guardian-memory-test-");
-  const outcome = await runWorkload(join(directory, "report.json"));
+  const workloadPath = await compileMemoryWorkload(t);
+  const outcome = await runWorkload(workloadPath, join(directory, "report.json"));
   const metrics = validateMemoryOutcome(outcome);
   t.diagnostic(`memory regression metrics: ${JSON.stringify(metrics)}`);
   t.diagnostic(`peak sampled heap: ${(metrics.peakHeapUsed / 1024 / 1024).toFixed(2)} MiB; maximum RSS: ${(metrics.maxRss / 1024 / 1024).toFixed(2)} MiB`);

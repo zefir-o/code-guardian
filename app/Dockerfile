@@ -70,7 +70,8 @@ RUN mkdir -p /app/data /workspace /home/node/.cache/trivy \
     && su -s /bin/sh node -c "trivy fs --download-db-only --scanners vuln /tmp" \
     && su -s /bin/sh node -c "trivy fs --download-java-db-only --scanners vuln /tmp"
 
-ENV NODE_ENV=production
+ENV NODE_ENV=production \
+    NODE_OPTIONS="--max-old-space-size=64 --max-semi-space-size=1"
 USER node
 EXPOSE 3000
 HEALTHCHECK --interval=5s --timeout=3s --start-period=30s --retries=12 \

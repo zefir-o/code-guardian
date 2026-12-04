@@ -320,7 +320,7 @@ them; they are no longer accepted implementation behavior.
   brief assumes 500 MB but provides no such asset).
 - README documents running `npm run generate-fixture -- tmp/trivy-fixture.json 525`
   from `app/`, followed by
-  `node --max-old-space-size=150 dist/index.js --self-test tmp/trivy-fixture.json`.
+  `node --max-old-space-size=150 --max-semi-space-size=1 dist/index.js --self-test tmp/trivy-fixture.json`.
   The self-test uses production report processing and compares parsed and
   persisted counts without reading the finding collection.
 - **Persistent routine verification:** `npm test` performs strict test

@@ -85,7 +85,10 @@ export class BenchmarkStore {
   public constructor(databaseUrl: string, client?: PrismaClient) {
     this.databaseUrl = resolveBenchmarkDatabaseUrl(databaseUrl);
     this.client = client ?? new PrismaClient({
-      adapter: new PrismaBetterSqlite3({ url: this.databaseUrl }),
+      adapter: new PrismaBetterSqlite3(
+        { url: this.databaseUrl },
+        { timestampFormat: "unixepoch-ms" },
+      ),
     });
   }
 

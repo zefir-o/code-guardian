@@ -1,70 +1,95 @@
+import { PrismaFindingStore } from "../../src/infrastructure/persistence/prisma-finding-store.js";
+import { PrismaJobStore } from "../../src/infrastructure/persistence/prisma-job-store.js";
+import { SqliteFindingPageQuery } from "../../src/infrastructure/persistence/sqlite-finding-page-query.js";
+import { withTemporarySqliteDatabase } from "../../src/infrastructure/persistence/temporary-sqlite-database.js";
 import { StreamJsonReportReader } from "../../src/infrastructure/report/stream-json-report-reader.js";
 import { criticalVulnerabilitySizeBytes } from "../../src/domain/critical-vulnerability.js";
+import type { CriticalVulnerability } from "../../src/domain/scan.js";
 import { FINDING_BATCH_BYTES, ReportProcessingService } from "../../src/service/report-processing.js";
 import type { FindingStore } from "../../src/service/ports/finding-store.js";
 import { silentLogger } from "../helpers/factories.js";
 import { EXPECTED_MEMORY_CRITICAL, generateMemoryReport } from "./report-generator.js";
 
-class MemoryFindingStore implements FindingStore {
-  storedCount = 0;
-  maxBatchSize = 0;
-  maxBatchBytes = 0;
+class MemorySampler {
   peakHeapUsed = 0;
   readonly batchHeapUsed: number[] = [];
 
   sample(): void {
     this.peakHeapUsed = Math.max(this.peakHeapUsed, process.memoryUsage().heapUsed);
   }
+}
 
-  async appendBatch(_scanId: string, findings: readonly import("../../src/domain/scan.js").CriticalVulnerability[]): Promise<void> {
+class MeasuringFindingStore implements FindingStore {
+  storedCount = 0;
+  maxBatchSize = 0;
+  maxBatchBytes = 0;
+
+  constructor(
+    private readonly delegate: FindingStore,
+    private readonly sampler: MemorySampler,
+  ) {}
+
+  async appendBatch(scanId: string, findings: readonly CriticalVulnerability[]): Promise<void> {
     let batchBytes = 0;
     for (const finding of findings) {
       if (finding.Severity !== "CRITICAL") throw new Error("non-critical finding reached the store");
       batchBytes += criticalVulnerabilitySizeBytes(finding);
     }
+    await this.delegate.appendBatch(scanId, findings);
     this.storedCount += findings.length;
     this.maxBatchSize = Math.max(this.maxBatchSize, findings.length);
     this.maxBatchBytes = Math.max(this.maxBatchBytes, batchBytes);
-    this.sample();
-    this.batchHeapUsed.push(process.memoryUsage().heapUsed);
+    this.sampler.sample();
+    this.sampler.batchHeapUsed.push(process.memoryUsage().heapUsed);
   }
 
   async getPage(): Promise<never> {
     throw new Error("memory workload must not retain or page findings");
   }
 
-  async count(): Promise<number> {
-    return this.storedCount;
+  async count(scanId: string): Promise<number> {
+    return this.delegate.count(scanId);
   }
 }
 
 async function main(): Promise<void> {
   const reportPath = process.argv[2];
   if (!reportPath) throw new Error("report path is required");
-  const store = new MemoryFindingStore();
-  await generateMemoryReport(reportPath, () => store.sample());
-  const generationPeakHeapUsed = store.peakHeapUsed;
-  store.peakHeapUsed = 0;
-  const service = new ReportProcessingService(new StreamJsonReportReader(), store, silentLogger);
-  const parsedCount = await service.process("memory-regression", reportPath);
-  store.sample();
-  const processingPeakHeapUsed = store.peakHeapUsed;
-  if (parsedCount !== EXPECTED_MEMORY_CRITICAL || store.storedCount !== EXPECTED_MEMORY_CRITICAL) {
-    throw new Error(`wrong CRITICAL count: parsed=${parsedCount}, stored=${store.storedCount}`);
-  }
-  if (store.maxBatchSize > 500) throw new Error(`batch limit exceeded: ${store.maxBatchSize}`);
-  if (store.maxBatchBytes > FINDING_BATCH_BYTES) throw new Error(`batch byte limit exceeded: ${store.maxBatchBytes}`);
-  process.stdout.write(`${JSON.stringify({
-    parsedCount,
-    storedCount: store.storedCount,
-    maxBatchSize: store.maxBatchSize,
-    maxBatchBytes: store.maxBatchBytes,
-    peakHeapUsed: Math.max(generationPeakHeapUsed, processingPeakHeapUsed),
-    generationPeakHeapUsed,
-    processingPeakHeapUsed,
-    batchHeapUsed: store.batchHeapUsed,
-    maxRss: process.resourceUsage().maxRSS * 1024,
-  })}\n`);
+  const sampler = new MemorySampler();
+  await generateMemoryReport(reportPath, () => sampler.sample());
+  const generationPeakHeapUsed = sampler.peakHeapUsed;
+  sampler.peakHeapUsed = 0;
+
+  const metrics = await withTemporarySqliteDatabase(silentLogger, async (prisma) => {
+    const scanId = "memory-regression";
+    await new PrismaJobStore(prisma).createJob({ id: scanId, repositoryUrl: "https://github.com/OWASP/NodeGoat" });
+    const persistentStore = new PrismaFindingStore(prisma, new SqliteFindingPageQuery(prisma));
+    const store = new MeasuringFindingStore(persistentStore, sampler);
+    const service = new ReportProcessingService(new StreamJsonReportReader(), store, silentLogger);
+    const parsedCount = await service.process(scanId, reportPath);
+    sampler.sample();
+    const storedCount = await store.count(scanId);
+    if (parsedCount !== EXPECTED_MEMORY_CRITICAL || storedCount !== EXPECTED_MEMORY_CRITICAL) {
+      throw new Error(`wrong CRITICAL count: parsed=${parsedCount}, stored=${storedCount}`);
+    }
+    if (store.storedCount !== EXPECTED_MEMORY_CRITICAL) {
+      throw new Error(`wrong delegated CRITICAL count: ${store.storedCount}`);
+    }
+    if (store.maxBatchSize > 500) throw new Error(`batch limit exceeded: ${store.maxBatchSize}`);
+    if (store.maxBatchBytes > FINDING_BATCH_BYTES) throw new Error(`batch byte limit exceeded: ${store.maxBatchBytes}`);
+    return {
+      parsedCount,
+      storedCount,
+      maxBatchSize: store.maxBatchSize,
+      maxBatchBytes: store.maxBatchBytes,
+      peakHeapUsed: Math.max(generationPeakHeapUsed, sampler.peakHeapUsed),
+      generationPeakHeapUsed,
+      processingPeakHeapUsed: sampler.peakHeapUsed,
+      batchHeapUsed: sampler.batchHeapUsed,
+      maxRss: process.resourceUsage().maxRSS * 1024,
+    };
+  });
+  process.stdout.write(`${JSON.stringify(metrics)}\n`);
 }
 
 main().catch((error: unknown) => {

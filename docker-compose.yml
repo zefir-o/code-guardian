@@ -20,7 +20,7 @@ services:
       TRIVY_TOKEN: ${TRIVY_TOKEN:-}
       TRIVY_SKIP_DB_UPDATE: "true"
       TRIVY_SKIP_JAVA_DB_UPDATE: "true"
-      NODE_OPTIONS: "--max-old-space-size=64"
+      NODE_OPTIONS: "--max-old-space-size=64 --max-semi-space-size=1"
       LOG_LEVEL: ${LOG_LEVEL:-info}
       TMPDIR: /workspace
     mem_limit: 200000000
