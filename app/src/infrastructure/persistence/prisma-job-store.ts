@@ -25,6 +25,10 @@ export class PrismaJobStore implements JobStore {
     return toScanJob(job);
   }
 
+  async countQueued(): Promise<number> {
+    return this.prisma.job.count({ where: { status: "Queued" } });
+  }
+
   async getJob(id: string): Promise<ScanJob | undefined> {
     const job = await this.prisma.job.findUnique({ where: { id } });
     return job ? toScanJob(job) : undefined;

@@ -40,7 +40,7 @@ export async function generateMemoryReport(
           PkgName: `package-${index % 100}`,
           InstalledVersion: "1.0.0",
           FixedVersion: "1.0.1",
-          Title: `Finding ${index}`,
+          Title: severity === "CRITICAL" && index < 4_000 ? "t".repeat(64 * 1024) : `Finding ${index}`,
           Severity: severity,
           IgnoredPayload: ignoredPayload,
         };

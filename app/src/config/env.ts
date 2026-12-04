@@ -8,6 +8,7 @@ export interface AppConfig {
   scanWorkers: number;
   apiConcurrency: number;
   apiMaxPendingSubmissions: number;
+  apiMaxQueuedJobs: number;
   cloneTimeoutMs: number;
   cloneMaxBytes: number;
   reportMaxVulnerabilityBytes: number;
@@ -71,6 +72,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     1_000_000,
     errors,
   );
+  const apiMaxQueuedJobs = parseInteger(
+    env.API_MAX_QUEUED_JOBS,
+    "API_MAX_QUEUED_JOBS",
+    100_000,
+    1,
+    1_000_000,
+    errors,
+  );
   const cloneTimeoutMs = parseInteger(
     env.CLONE_TIMEOUT_MS,
     "CLONE_TIMEOUT_MS",
@@ -117,6 +126,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     scanWorkers,
     apiConcurrency,
     apiMaxPendingSubmissions,
+    apiMaxQueuedJobs,
     cloneTimeoutMs,
     cloneMaxBytes,
     reportMaxVulnerabilityBytes,

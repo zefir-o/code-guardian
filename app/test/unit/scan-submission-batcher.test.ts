@@ -9,10 +9,14 @@ import type { ScanUnitOfWork } from "../../src/service/ports/unit-of-work.js";
 import { ScanSubmissionBatcher } from "../../src/service/scan-submission-batcher.js";
 import { createJob, deferred, silentLogger } from "../helpers/factories.js";
 
-function transactionWith(createJob: JobStore["createJob"]): JobStore {
+function transactionWith(
+  createJob: JobStore["createJob"],
+  countQueued: JobStore["countQueued"] = async () => 0,
+): JobStore {
   const unexpected = async (): Promise<never> => { throw new Error("unexpected job-store call"); };
   return {
     createJob,
+    countQueued,
     getJob: unexpected,
     findNextQueued: unexpected,
     listByStatus: unexpected,
@@ -162,6 +166,48 @@ test("releases capacity after persistence failure", async () => {
   });
 });
 
+test("enforces the durable queue ceiling inside submission transactions", async () => {
+  let queued = 0;
+  let generated = 0;
+  const unitOfWork: ScanUnitOfWork = {
+    async run(work) {
+      return work({
+        jobs: transactionWith(
+          async (input) => {
+            queued += 1;
+            return createJob({ id: input.id, repositoryUrl: input.repositoryUrl });
+          },
+          async () => queued,
+        ),
+        audit: { async record() {} },
+      });
+    },
+  };
+  const batcher = new ScanSubmissionBatcher(
+    unitOfWork,
+    () => `scan-${generated++}`,
+    silentLogger,
+    100,
+    1_024,
+    2,
+  );
+
+  await Promise.all([
+    batcher.submit("https://github.com/one/repo"),
+    batcher.submit("https://github.com/two/repo"),
+  ]);
+  assert.equal(queued, 2);
+  await assert.rejects(batcher.submit("https://github.com/excess/repo"), ScanSubmissionOverloadError);
+  assert.equal(generated, 2);
+
+  queued -= 1;
+  assert.deepEqual(await batcher.submit("https://github.com/three/repo"), {
+    scanId: "scan-2",
+    status: "Queued",
+  });
+  assert.equal(queued, 2);
+});
+
 test("rejects invalid batch sizes and backlog limits", () => {
   const unused: ScanUnitOfWork = { async run() { throw new Error("unused"); } };
   for (const size of [0, -1, 1.5]) {
@@ -174,6 +220,10 @@ test("rejects invalid batch sizes and backlog limits", () => {
     assert.throws(
       () => new ScanSubmissionBatcher(unused, () => "unused", silentLogger, 100, limit),
       /maximum pending submissions must be positive/,
+    );
+    assert.throws(
+      () => new ScanSubmissionBatcher(unused, () => "unused", silentLogger, 100, 1_024, limit),
+      /maximum queued jobs must be positive/,
     );
   }
 });

@@ -11,6 +11,7 @@ export type JobStatusUpdate =
 
 export interface JobStore {
   createJob(input: CreateJobInput): Promise<ScanJob>;
+  countQueued(): Promise<number>;
   getJob(id: string): Promise<ScanJob | undefined>;
   findNextQueued(): Promise<ScanJob | undefined>;
   listByStatus(status: ScanStatus, limit: number): Promise<ScanJob[]>;

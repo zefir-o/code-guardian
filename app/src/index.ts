@@ -47,6 +47,7 @@ export async function main(): Promise<void> {
         logger,
         undefined,
         config.apiMaxPendingSubmissions,
+        config.apiMaxQueuedJobs,
       );
       const service = new ScanService(
         jobs,
@@ -113,6 +114,7 @@ export async function main(): Promise<void> {
       logger,
       undefined,
       config.apiMaxPendingSubmissions,
+      config.apiMaxQueuedJobs,
     );
     const service = new ScanService(
       jobs,

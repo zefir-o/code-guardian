@@ -25,6 +25,7 @@ const DEFAULT_FINDING_LIMIT = 500;
 const MAX_ROOT_FIELDS = 10;
 const MAX_MUTATIONS = 1;
 const MAX_OPERATION_FINDINGS = 500;
+const MAX_OPERATION_RESPONSE_FIELDS = 4_096;
 const MAX_DOCUMENT_DEPTH = 50;
 
 const schema = buildSchema(`
@@ -135,49 +136,22 @@ function documentExceedsDepth(
   return false;
 }
 
-function collectRootFields(
-  operation: NonNullable<ReturnType<typeof getOperationAST>>,
+function collectFields(
+  selectionSets: readonly SelectionSetNode[],
   fragments: ReadonlyMap<string, FragmentDefinitionNode>,
 ): Map<string, FieldNode[]> {
   const fields = new Map<string, FieldNode[]>();
   const visitedFragments = new Set<string>();
-
-  function visit(selectionSet: SelectionSetNode): void {
+  const pending = [...selectionSets];
+  while (pending.length > 0) {
+    const selectionSet = pending.pop();
+    if (!selectionSet) continue;
     for (const selection of selectionSet.selections) {
       if (selection.kind === Kind.FIELD) {
         const responseKey = selection.alias?.value ?? selection.name.value;
         const mergedFields = fields.get(responseKey);
         if (mergedFields) mergedFields.push(selection);
         else fields.set(responseKey, [selection]);
-      } else if (selection.kind === Kind.INLINE_FRAGMENT) {
-        visit(selection.selectionSet);
-      } else if (!visitedFragments.has(selection.name.value)) {
-        visitedFragments.add(selection.name.value);
-        const fragment = fragments.get(selection.name.value);
-        if (fragment) visit(fragment.selectionSet);
-      }
-    }
-  }
-
-  visit(operation.selectionSet);
-  return fields;
-}
-
-function findingPageCount(
-  fields: readonly FieldNode[],
-  fragments: ReadonlyMap<string, FragmentDefinitionNode>,
-): number {
-  const pending = fields.flatMap((field) => field.selectionSet ? [field.selectionSet] : []);
-  const visitedFragments = new Set<string>();
-  let findingFields = 0;
-  let nextCursorRequested = false;
-  while (pending.length > 0) {
-    const selectionSet = pending.pop();
-    if (!selectionSet) continue;
-    for (const selection of selectionSet.selections) {
-      if (selection.kind === Kind.FIELD) {
-        if (selection.name.value === "criticalVulnerabilities") findingFields += 1;
-        if (selection.name.value === "nextCursor") nextCursorRequested = true;
       } else if (selection.kind === Kind.INLINE_FRAGMENT) {
         pending.push(selection.selectionSet);
       } else if (!visitedFragments.has(selection.name.value)) {
@@ -187,7 +161,62 @@ function findingPageCount(
       }
     }
   }
+  return fields;
+}
+
+function collectRootFields(
+  operation: NonNullable<ReturnType<typeof getOperationAST>>,
+  fragments: ReadonlyMap<string, FragmentDefinitionNode>,
+): Map<string, FieldNode[]> {
+  return collectFields([operation.selectionSet], fragments);
+}
+
+function findingPageCount(
+  fields: readonly FieldNode[],
+  fragments: ReadonlyMap<string, FragmentDefinitionNode>,
+): number {
+  const selections = collectFields(
+    fields.flatMap((field) => field.selectionSet ? [field.selectionSet] : []),
+    fragments,
+  );
+  let findingFields = 0;
+  let nextCursorRequested = false;
+  for (const selected of selections.values()) {
+    const field = selected[0];
+    if (field?.name.value === "criticalVulnerabilities") findingFields += 1;
+    if (field?.name.value === "nextCursor") nextCursorRequested = true;
+  }
   return Math.max(findingFields, nextCursorRequested ? 1 : 0);
+}
+
+function responseFieldCount(
+  operation: NonNullable<ReturnType<typeof getOperationAST>>,
+  fragments: ReadonlyMap<string, FragmentDefinitionNode>,
+  variables: Record<string, unknown> | undefined,
+): number {
+  function visit(
+    selectionSets: readonly SelectionSetNode[],
+    findingLimit: number,
+    root: boolean,
+  ): number {
+    let count = 0;
+    for (const fields of collectFields(selectionSets, fragments).values()) {
+      const field = fields[0];
+      if (!field) continue;
+      const childSelectionSets = fields.flatMap((selected) => selected.selectionSet ? [selected.selectionSet] : []);
+      const childFindingLimit = root && field.name.value === "scan"
+        ? requestedFindingLimit(field, operation, variables)
+        : findingLimit;
+      const childCount = childSelectionSets.length > 0
+        ? visit(childSelectionSets, childFindingLimit, false)
+        : 0;
+      count += 1 + (field.name.value === "criticalVulnerabilities" ? findingLimit * childCount : childCount);
+      if (count > MAX_OPERATION_RESPONSE_FIELDS) return count;
+    }
+    return count;
+  }
+
+  return visit([operation.selectionSet], DEFAULT_FINDING_LIMIT, true);
 }
 
 function requestedFindingLimit(
@@ -247,9 +276,13 @@ function operationCostError(
       return badUserInput(`GraphQL operations may request at most ${MAX_OPERATION_FINDINGS} findings in total`);
     }
   }
+  if (responseFieldCount(operation, fragments, variables) > MAX_OPERATION_RESPONSE_FIELDS) {
+    return badUserInput(
+      `GraphQL operations may contain at most ${MAX_OPERATION_RESPONSE_FIELDS} expanded response fields`,
+    );
+  }
   return undefined;
 }
-
 function badUserInput(message: string): GraphQLError {
   return new GraphQLError(message, { extensions: { code: "BAD_USER_INPUT" } });
 }

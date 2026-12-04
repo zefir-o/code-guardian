@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { ReportProcessingService } from "../../src/service/report-processing.js";
+import { criticalVulnerabilitySizeBytes } from "../../src/domain/critical-vulnerability.js";
 import type { FindingStore } from "../../src/service/ports/finding-store.js";
 import type { LogFields, Logger } from "../../src/service/ports/logger.js";
 import type { ReportReader } from "../../src/service/ports/report-reader.js";
@@ -60,6 +61,22 @@ test("filters mixed values and writes exact and partial batches", async () => {
     message: "report parsing completed",
     fields: { scanId: "scan-batch", stored: 1001, skippedMalformedCritical: 0 },
   });
+});
+
+test("flushes batches before the aggregate retained-byte budget is exceeded", async () => {
+  const finding = createFinding({ Title: "x".repeat(1024) });
+  const findingBytes = criticalVulnerabilitySizeBytes(finding);
+  const store = new RecordingFindingStore();
+  const service = new ReportProcessingService(
+    readerOf(Array.from({ length: 7 }, () => finding)),
+    store,
+    new RecordingLogger(),
+    500,
+    findingBytes * 3,
+  );
+
+  assert.equal(await service.process("scan-bytes", "report.json"), 7);
+  assert.deepEqual(store.batches, [3, 3, 1]);
 });
 
 test("does not write empty batches at an exact boundary or for an empty report", async () => {

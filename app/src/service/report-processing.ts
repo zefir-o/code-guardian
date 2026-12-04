@@ -1,5 +1,6 @@
 import {
   criticalVulnerabilityFromUnknown,
+  criticalVulnerabilitySizeBytes,
   isCriticalVulnerabilityRecord,
 } from "../domain/critical-vulnerability.js";
 import type { CriticalVulnerability } from "../domain/scan.js";
@@ -8,6 +9,7 @@ import type { Logger } from "./ports/logger.js";
 import type { ReportReader } from "./ports/report-reader.js";
 
 const BATCH_SIZE = 500;
+export const FINDING_BATCH_BYTES = 1024 ** 2;
 
 export class ReportProcessingService {
   constructor(
@@ -15,30 +17,42 @@ export class ReportProcessingService {
     private readonly findings: FindingStore,
     private readonly logger: Logger,
     private readonly batchSize = BATCH_SIZE,
-  ) {}
+    private readonly maxBatchBytes = FINDING_BATCH_BYTES,
+  ) {
+    if (!Number.isInteger(batchSize) || batchSize < 1) throw new Error("finding batch size must be positive");
+    if (!Number.isInteger(maxBatchBytes) || maxBatchBytes < 1) {
+      throw new Error("finding batch byte limit must be positive");
+    }
+  }
 
   async process(scanId: string, reportPath: string): Promise<number> {
     this.logger.info("report parsing started", { scanId, reportPath });
     let batch: CriticalVulnerability[] = [];
+    let batchBytes = 0;
     let stored = 0;
     let skippedMalformedCritical = 0;
+    const flush = async (): Promise<void> => {
+      if (batch.length === 0) return;
+      await this.findings.appendBatch(scanId, batch);
+      stored += batch.length;
+      batch = [];
+      batchBytes = 0;
+    };
     for await (const value of this.reader.readVulnerabilities(reportPath)) {
       const finding = criticalVulnerabilityFromUnknown(value);
       if (!finding) {
         if (isCriticalVulnerabilityRecord(value)) skippedMalformedCritical += 1;
         continue;
       }
-      batch.push(finding);
-      if (batch.length >= this.batchSize) {
-        await this.findings.appendBatch(scanId, batch);
-        stored += batch.length;
-        batch = [];
+      const findingBytes = criticalVulnerabilitySizeBytes(finding);
+      if (batch.length > 0 && (batch.length >= this.batchSize || batchBytes + findingBytes > this.maxBatchBytes)) {
+        await flush();
       }
+      batch.push(finding);
+      batchBytes += findingBytes;
+      if (batch.length >= this.batchSize || batchBytes >= this.maxBatchBytes) await flush();
     }
-    if (batch.length > 0) {
-      await this.findings.appendBatch(scanId, batch);
-      stored += batch.length;
-    }
+    await flush();
     this.logger.info("report parsing completed", { scanId, stored, skippedMalformedCritical });
     return stored;
   }

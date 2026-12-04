@@ -4,6 +4,7 @@ import type { Logger } from "./ports/logger.js";
 import type { ScanUnitOfWork } from "./ports/unit-of-work.js";
 
 const SUBMISSION_BATCH_SIZE = 100;
+const MAX_QUEUED_JOBS = 100_000;
 
 export interface ScanSubmission {
   scanId: string;
@@ -28,10 +29,14 @@ export class ScanSubmissionBatcher {
     private readonly logger: Logger,
     private readonly batchSize = SUBMISSION_BATCH_SIZE,
     private readonly maxPendingSubmissions = 1_024,
+    private readonly maxQueuedJobs = MAX_QUEUED_JOBS,
   ) {
     if (!Number.isInteger(batchSize) || batchSize < 1) throw new Error("submission batch size must be positive");
     if (!Number.isInteger(maxPendingSubmissions) || maxPendingSubmissions < 1) {
       throw new Error("maximum pending submissions must be positive");
+    }
+    if (!Number.isInteger(maxQueuedJobs) || maxQueuedJobs < 1) {
+      throw new Error("maximum queued jobs must be positive");
     }
   }
 
@@ -66,10 +71,13 @@ export class ScanSubmissionBatcher {
     try {
       const submissions = await this.unitOfWork.run(async ({ jobs, audit }) => {
         const created: ScanSubmission[] = [];
+        let queuedJobs = await jobs.countQueued();
         for (const request of batch) {
+          if (queuedJobs >= this.maxQueuedJobs) throw new ScanSubmissionOverloadError();
           const job = await jobs.createJob({ id: this.generateId(), repositoryUrl: request.repositoryUrl });
           await audit.record({ scanId: job.id, status: "Queued" });
           created.push({ scanId: job.id, status: "Queued" });
+          queuedJobs += 1;
         }
         return created;
       });

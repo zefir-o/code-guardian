@@ -7,6 +7,7 @@ import test from "node:test";
 
 import { EXPECTED_MEMORY_CRITICAL } from "./report-generator.js";
 import { temporaryDirectory } from "../helpers/temporary-directory.js";
+import { FINDING_BATCH_BYTES } from "../../src/service/report-processing.js";
 
 const MAX_HEAP_BYTES = 48 * 1024 * 1024;
 const MAX_RSS_BYTES = 192 * 1024 * 1024;
@@ -15,6 +16,7 @@ interface MemoryMetrics {
   parsedCount: number;
   storedCount: number;
   maxBatchSize: number;
+  maxBatchBytes: number;
   peakHeapUsed: number;
   maxRss: number;
 }
@@ -47,12 +49,14 @@ export function validateMemoryOutcome(outcome: ProcessOutcome): MemoryMetrics {
     parsedCount: requiredMetric(body, "parsedCount"),
     storedCount: requiredMetric(body, "storedCount"),
     maxBatchSize: requiredMetric(body, "maxBatchSize"),
+    maxBatchBytes: requiredMetric(body, "maxBatchBytes"),
     peakHeapUsed: requiredMetric(body, "peakHeapUsed"),
     maxRss: requiredMetric(body, "maxRss"),
   };
   assert.equal(metrics.parsedCount, EXPECTED_MEMORY_CRITICAL, diagnostics);
   assert.equal(metrics.storedCount, EXPECTED_MEMORY_CRITICAL, diagnostics);
   assert.equal(metrics.maxBatchSize > 0 && metrics.maxBatchSize <= 500, true, diagnostics);
+  assert.ok(metrics.maxBatchBytes > 0 && metrics.maxBatchBytes <= FINDING_BATCH_BYTES, diagnostics);
   assert.ok(metrics.peakHeapUsed <= MAX_HEAP_BYTES, `sampled heap budget exceeded: ${diagnostics}`);
   assert.ok(metrics.maxRss <= MAX_RSS_BYTES, `RSS budget exceeded: ${diagnostics}`);
   return metrics;
@@ -100,6 +104,7 @@ test("memory validation rejects every missing or failing outcome", () => {
       parsedCount: EXPECTED_MEMORY_CRITICAL,
       storedCount: EXPECTED_MEMORY_CRITICAL,
       maxBatchSize: 500,
+      maxBatchBytes: FINDING_BATCH_BYTES,
       peakHeapUsed: MAX_HEAP_BYTES,
       maxRss: MAX_RSS_BYTES,
     }),
@@ -114,6 +119,7 @@ test("memory validation rejects every missing or failing outcome", () => {
     { ...valid, stdout: JSON.stringify({ ...JSON.parse(valid.stdout), parsedCount: 0 }) },
     { ...valid, stdout: JSON.stringify({ ...JSON.parse(valid.stdout), storedCount: 0 }) },
     { ...valid, stdout: JSON.stringify({ ...JSON.parse(valid.stdout), maxBatchSize: 501 }) },
+    { ...valid, stdout: JSON.stringify({ ...JSON.parse(valid.stdout), maxBatchBytes: FINDING_BATCH_BYTES + 1 }) },
     { ...valid, stdout: JSON.stringify({ ...JSON.parse(valid.stdout), peakHeapUsed: MAX_HEAP_BYTES + 1 }) },
     { ...valid, stdout: JSON.stringify({ ...JSON.parse(valid.stdout), maxRss: MAX_RSS_BYTES + 1 }) },
   ];

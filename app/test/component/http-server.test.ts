@@ -121,6 +121,7 @@ test("releases submission capacity after a disconnected client's persistence set
           async createJob(input: Parameters<JobStore["createJob"]>[0]) {
             return createJob({ id: input.id, repositoryUrl: input.repositoryUrl });
           },
+          async countQueued() { return 0; },
         } as JobStore,
         audit: { async record() {} },
       });

@@ -19,6 +19,7 @@ function lifecycleHarness(overrides: Partial<JobStore> = {}) {
   let transactions = 0;
   const jobs: JobStore = {
     async createJob() { throw new Error("not used"); },
+    async countQueued() { return 0; },
     async getJob() { return undefined; },
     async findNextQueued() { return undefined; },
     async listByStatus() { return []; },

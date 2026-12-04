@@ -23,7 +23,7 @@ export class StreamJsonReportReader implements ReportReader {
     const processing = pipeline(
       createReadStream(reportPath, { highWaterMark: this.readChunkBytes }),
       new VulnerabilityByteLimiter(this.maxVulnerabilityBytes),
-      parser.asStream(),
+      parser.asStream({ maxPackedLength: this.maxVulnerabilityBytes }),
       pick.asStream({ filter: VULNERABILITY_PATH }),
       values,
     );

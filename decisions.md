@@ -75,12 +75,12 @@ them; they are no longer accepted implementation behavior.
 
 - **Unbounded result reads.** The former repository loaded every finding on
   every poll, and the self-test loaded all findings to count them. Now
-  `JobStore` reads only metadata, `FindingStore` reads stable cursor pages of
-  500, Fastify streams the unchanged full-list JSON representation with
-  backpressure, and the self-test uses `FindingStore.count()`. The optional
-  public cursor extension reuses that internal boundary so browsers can avoid
-  materializing the complete result; existing unparameterized clients retain
-  the full streamed representation.
+  `JobStore` reads only metadata, `FindingStore` reads stable cursor pages
+  capped at 500 rows and 1 MiB, Fastify streams the unchanged full-list JSON
+  representation with backpressure, and the self-test uses
+  `FindingStore.count()`. The optional public cursor extension reuses that
+  internal boundary so browsers can avoid materializing the complete result;
+  existing unparameterized clients retain the full streamed representation.
 - **Incomplete layer APIs and infrastructure isolation.** Filesystem,
   streaming, scanner availability, audit, logging, and web lifecycle now have
   application-owned contracts. Repository and CRITICAL policies live in the
@@ -96,12 +96,15 @@ them; they are no longer accepted implementation behavior.
   transaction-bound job and audit stores so every state change and its event
   commit or roll back together. PostgreSQL can replace SQLite later (required
   for multi-replica scaling; SQLite cannot do `SKIP LOCKED`-style claiming).
-- **`jobs` table is the queue.** Restart recovery: jobs left in `Scanning` at
-  startup are marked `Failed` ("service restarted"); `Queued` jobs resume
-  automatically. Metadata queries never join or map findings.
+- **`jobs` table is the queue.** `API_MAX_QUEUED_JOBS` caps durable queued
+  work (default 100,000); the check and job/audit creation share one serialized
+  transaction, and claiming a job frees capacity. Restart recovery: jobs left
+  in `Scanning` at startup are marked `Failed` ("service restarted"); `Queued`
+  jobs resume automatically. Metadata queries never join or map findings.
 - **`vulnerabilities` table** — CRITICAL findings, streamed from the report
-  reader and written in batches of 500. Reads use stable ascending numeric-ID
-  cursors, at most 500 rows per page, plus a separate count operation.
+  reader and written in batches capped at 500 items and 1 MiB. Reads use stable
+  ascending numeric-ID cursors, at most 500 rows and 1 MiB per page, plus a
+  separate count operation.
 - **`job_events` table** — persisted audit trail of every state transition.
 - Single app instance only; multi-replica deployment is documented future
   work (needs DB job-claiming + PostgreSQL).
@@ -178,7 +181,8 @@ them; they are no longer accepted implementation behavior.
 - HTTP admission accepts at most 1,024 sockets and uses a 10,000-entry listen
   backlog. `API_CONCURRENCY` bounds metadata/finding reads (default 16), while
   `ScanSubmissionBatcher` serializes durable submissions in transactions of at
-  most 100 jobs and matching audit events. The constrained runtime uses a 64
+  most 100 jobs and matching audit events. `API_MAX_QUEUED_JOBS` bounds durable
+  queued work in the same transactions. The constrained runtime uses a 64
   MiB V8 old-space cap and an exact 200,000,000-byte cgroup/no-swap limit.
   The external-client acceptance burst retries connection-limit resets and
   verifies 10,000 correct GETs, 10,000 unique POSTs, and exact persisted counts.
@@ -249,15 +253,20 @@ them; they are no longer accepted implementation behavior.
   exact `Results.<index>.Vulnerabilities.<index>` path filter, and
   `streamValues`. It yields one vulnerability at a time with pipeline
   backpressure and destroys the pipeline on errors or early consumer exit.
+  Raw strings, keys, and numbers are capped before the parser can accumulate
+  them, in addition to the per-vulnerability raw-byte cap.
   Never `fs.readFile`/`JSON.parse` on results (pass/fail).
 - `ReportProcessingService` applies domain CRITICAL filtering and writes
-  bounded 500-item batches. Malformed CRITICAL records are skipped and counted
-  as `skippedMalformedCritical` in the completion log; malformed JSON and
-  reader/storage failures remain fatal to the scan. Status polls load metadata
-  only. Unparameterized finished responses use 500-row cursor pages and
-  incremental Fastify JSON output; opt-in paginated responses return one bounded
-  page and its next cursor. If a storage read fails after full-response
-  streaming begins, the response is aborted rather than presented as complete.
+  batches bounded to 500 items and 1 MiB of retained finding data. Malformed
+  CRITICAL records are skipped and counted as `skippedMalformedCritical` in
+  the completion log; malformed JSON and reader/storage failures remain fatal
+  to the scan. Status polls load metadata only. Finished responses use stable
+  cursor pages capped at 500 rows and 1 MiB of retained finding data, with a
+  continuation cursor whenever either page budget is reached. Unparameterized
+  responses use incremental Fastify JSON output; opt-in paginated responses
+  return one bounded page and its next cursor. If a storage read fails after
+  full-response streaming begins, the response is aborted rather than
+  presented as complete.
 - Each scan gets a workspace `os.tmpdir()/code-guardian/<scanId>/`; clone and
   JSON report live there and are deleted in a `finally` block on **every**
   outcome — success, Trivy failure, clone failure, disk-full, parse error.
@@ -321,12 +330,13 @@ them; they are no longer accepted implementation behavior.
   responses, unique IDs, exact job/audit counts, health, OOM state, and cgroup
   headroom without including the load generator in the app's memory accounting.
 - **Routine memory regression:** a streamed 10,001-finding report with ignored
-  payload fields runs through the production reader and processor in a child
-  with a 64 MiB old-space cap. The parent requires exactly 2,501 CRITICAL
-  findings, maximum 500-item writes, at most 48 MiB sampled heap and 192 MiB
-  maximum RSS, and reports measured values. Its store keeps only counters and
-  metrics, not expected findings. Missing metrics, incorrect counts, OOM,
-  non-zero exits, and excess resource use fail the suite. This fast regression
+  payload fields and large retained CRITICAL fields runs through the production
+  reader and processor in a child with a 64 MiB old-space cap. The parent
+  requires exactly 2,501 CRITICAL findings, maximum 500-item/1 MiB writes, at
+  most 48 MiB sampled heap and 192 MiB maximum RSS, and reports measured values.
+  Its store keeps only counters and metrics, not expected findings. Missing
+  metrics, incorrect counts, OOM, non-zero exits, and excess resource use fail
+  the suite. This fast regression
   does not replace the 525 MiB self-test or the WSL whole-container cgroup,
   real-scan, failure, and negative-control acceptance workloads.
 

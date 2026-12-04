@@ -115,7 +115,12 @@ test("GraphQL rejects excessive root fields, finding fan-out, and mutations befo
   });
   const aliases = Array.from({ length: 11 }, (_, index) =>
     `scan${index}: scan(id: "scan-${index}") { id status }`);
+  const vulnerabilityAliases = Array.from({ length: 9 }, (_, index) => `alias${index}: VulnerabilityID`);
   const requests = [
+    {
+      query: `{ scan(id: "amplified", limit: 500) { criticalVulnerabilities { ${vulnerabilityAliases.join("\n")} } } }`,
+      expectedMessage: "at most 4096 expanded response fields",
+    },
     {
       query: `{ ${aliases.join("\n")} }`,
       expectedMessage: "at most 10 root fields",
@@ -586,6 +591,7 @@ test("GraphQL submits and retrieves a scan end to end through the real service",
       return job;
     },
     async getJob(id) { return jobsById.get(id); },
+    async countQueued() { return [...jobsById.values()].filter((job) => job.status === "Queued").length; },
     findNextQueued: unused,
     listByStatus: unused,
     updateStatus: unused,

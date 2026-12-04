@@ -113,6 +113,21 @@ test("rejects an oversized single string without emitting it or later findings",
   assert.deepEqual(received, [first]);
 });
 
+test("rejects oversized packed strings, keys, and numbers outside vulnerabilities", async (t) => {
+  const reports = [
+    `{"Results":[{"IgnoredPayload":"${"x".repeat(65)}"}]}`,
+    `{"${"k".repeat(65)}":"ignored"}`,
+    `{"IgnoredNumber":${"1".repeat(65)}}`,
+  ];
+  for (const contents of reports) {
+    const path = await rawReport(t, contents);
+    await assert.rejects(
+      collect(new StreamJsonReportReader(64, 8).readVulnerabilities(path)),
+      /JSON packed value exceeds the raw byte limit of 64 bytes/,
+    );
+  }
+});
+
 test("ignores empty, missing, nested, and unrelated arrays", async (t) => {
   const path = await report(t, {
     Results: [

@@ -20,6 +20,7 @@ function unusedJobStore(overrides: Partial<JobStore> = {}): JobStore {
   const unused = async (): Promise<never> => { throw new Error("unexpected job-store call"); };
   return {
     createJob: unused,
+    countQueued: async () => 0,
     getJob: unused,
     findNextQueued: unused,
     listByStatus: unused,

@@ -7,6 +7,7 @@ import { PrismaAuditTrail } from "../../src/infrastructure/persistence/prisma-au
 import { PrismaFindingStore } from "../../src/infrastructure/persistence/prisma-finding-store.js";
 import { PrismaJobStore } from "../../src/infrastructure/persistence/prisma-job-store.js";
 import { PrismaUnitOfWork } from "../../src/infrastructure/persistence/prisma-unit-of-work.js";
+import { criticalVulnerabilitySizeBytes } from "../../src/domain/critical-vulnerability.js";
 import { withTemporarySqliteDatabase } from "../../src/infrastructure/persistence/temporary-sqlite-database.js";
 import { ScanLifecycle } from "../../src/service/scan-lifecycle.js";
 import { createFinding, silentLogger } from "../helpers/factories.js";
@@ -29,6 +30,7 @@ test("Prisma stores preserve job, finding, audit, transaction, and recovery beha
     assert.equal(first.status, "Queued");
     assert.equal(first.errorCode, null);
     assert.equal(await jobs.getJob("missing"), undefined);
+    assert.equal(await jobs.countQueued(), 2);
     assert.equal((await jobs.findNextQueued())?.id, "first");
     await jobs.ping();
 
@@ -59,6 +61,19 @@ test("Prisma stores preserve job, finding, audit, transaction, and recovery beha
     assert.deepEqual(fullFinalPage.findings, pageTwo.findings);
     assert.ok(fullFinalPage.nextCursor);
     assert.deepEqual(await findings.getPage("first", fullFinalPage.nextCursor, 1), { findings: [] });
+    const repeated = createFinding({ VulnerabilityID: "CVE-BYTE", Title: "x".repeat(256) });
+    await findings.appendBatch("second", [repeated, repeated, repeated]);
+    const byteBounded = new PrismaFindingStore(prisma, criticalVulnerabilitySizeBytes(repeated) * 2);
+    const bytePageOne = await byteBounded.getPage("second", undefined, 500);
+    assert.equal(bytePageOne.findings.length, 2);
+    assert.ok(bytePageOne.nextCursor);
+    const bytePageTwo = await byteBounded.getPage("second", bytePageOne.nextCursor, 500);
+    assert.equal(bytePageTwo.findings.length, 1);
+    assert.equal(bytePageTwo.nextCursor, undefined);
+    assert.deepEqual(
+      [...bytePageOne.findings, ...bytePageTwo.findings].map((finding) => finding.VulnerabilityID),
+      ["CVE-BYTE", "CVE-BYTE", "CVE-BYTE"],
+    );
     const keysetPlan = await prisma.$queryRaw<Array<{ detail: string }>>`
       EXPLAIN QUERY PLAN
       SELECT id FROM vulnerabilities
