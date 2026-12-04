@@ -12,11 +12,7 @@
     "dev": "tsx watch src/index.ts",
     "postinstall": "prisma generate",
     "prisma:generate": "prisma generate",
-    "prisma:deploy": "prisma migrate deploy",
-    "generate-fixture": "tsx scripts/generate-fixture.ts",
-    "test": "npm run test:typecheck && tsx --test --test-concurrency=1 test/index.ts",
-    "test:typecheck": "tsc -p tsconfig.test.json",
-    "test:coverage": "npm run test:typecheck && tsx --test --experimental-test-coverage --test-concurrency=1 test/index.ts"
+    "prisma:deploy": "prisma migrate deploy"
   },
   "dependencies": {
     "@fastify/helmet": "^13.0.2",

@@ -315,16 +315,17 @@ them; they are no longer accepted implementation behavior.
 
 ## Verification
 
-- `app/scripts/generate-fixture.ts` fabricates a 500 MB+ Trivy-shaped JSON (a
+- `verification/scripts/generate-fixture.ts` fabricates a 500 MB+ Trivy-shaped JSON (a
   real NodeGoat scan is far too small to exercise the OOM requirement — the
   brief assumes 500 MB but provides no such asset).
 - README documents running `npm run generate-fixture -- tmp/trivy-fixture.json 525`
-  from `app/`, followed by
-  `node --max-old-space-size=150 --max-semi-space-size=1 dist/index.js --self-test tmp/trivy-fixture.json`.
+  from `verification/`, followed by `npm run self-test -- tmp/trivy-fixture.json`.
+  The self-test entry preserves the assignment's 150 MiB old-space limit and the
+  constrained runtime's 1 MiB semi-space setting.
   The self-test uses production report processing and compares parsed and
   persisted counts without reading the finding collection.
 - **Persistent routine verification:** `npm test` performs strict test
-  type-checking and runs the explicit cross-platform `app/test/index.ts` entry;
+  type-checking and runs the explicit cross-platform `verification/test/index.ts` entry;
   `npm run test:coverage` adds Node's per-file TypeScript source coverage.
   Tests use `node:test`, `tsx`, and typed mocks/fakes at external process,
   clock, network, persistence, and workspace boundaries, while retaining real

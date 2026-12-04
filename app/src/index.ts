@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { resolve } from "node:path";
 import { loadConfig } from "./config/env.js";
 import { FastifyWebServer } from "./controller/http-server.js";
 import { RepositoryUrlPolicy } from "./domain/repository-url.js";
@@ -11,7 +10,6 @@ import { PrismaFindingStore } from "./infrastructure/persistence/prisma-finding-
 import { PrismaJobStore } from "./infrastructure/persistence/prisma-job-store.js";
 import { PrismaUnitOfWork } from "./infrastructure/persistence/prisma-unit-of-work.js";
 import { SqliteFindingPageQuery } from "./infrastructure/persistence/sqlite-finding-page-query.js";
-import { withTemporarySqliteDatabase } from "./infrastructure/persistence/temporary-sqlite-database.js";
 import { StreamJsonReportReader } from "./infrastructure/report/stream-json-report-reader.js";
 import { LocalTrivyScanner } from "./infrastructure/scanner/local-trivy-scanner.js";
 import { AlwaysAvailableScanner, TrivyServerAvailability } from "./infrastructure/scanner/scanner-availability.js";
@@ -27,49 +25,12 @@ import { ScanLifecycle } from "./service/scan-lifecycle.js";
 import { ScanService } from "./service/scan-service.js";
 import { ScanSubmissionBatcher } from "./service/scan-submission-batcher.js";
 import { ScanPipeline } from "./worker/scan-pipeline.js";
-import { runFixtureSelfTest } from "./worker/self-test.js";
 import { WorkerPool } from "./worker/worker-pool.js";
 
 export async function main(): Promise<void> {
   const config = loadConfig();
   const fastifyLogger = createPinoLogger(config.logLevel);
   const logger: Logger = new PinoLogger(fastifyLogger);
-  const selfTestIndex = process.argv.indexOf("--self-test");
-  if (selfTestIndex >= 0) {
-    const report = process.argv[selfTestIndex + 1];
-    if (!report) throw new Error("--self-test requires a Trivy JSON report path");
-    await withTemporarySqliteDatabase(logger, async (prisma) => {
-      const jobs = new PrismaJobStore(prisma);
-      const findings = new PrismaFindingStore(prisma, new SqliteFindingPageQuery(prisma));
-      const unitOfWork = new PrismaUnitOfWork(prisma);
-      const lifecycle = new ScanLifecycle(unitOfWork);
-      const submissions = new ScanSubmissionBatcher(
-        unitOfWork,
-        randomUUID,
-        logger,
-        undefined,
-        config.apiMaxPendingSubmissions,
-        config.apiMaxQueuedJobs,
-      );
-      const service = new ScanService(
-        jobs,
-        findings,
-        unitOfWork,
-        logger,
-        randomUUID,
-        new OperationGate(config.apiConcurrency),
-        submissions,
-      );
-      const reports = new ReportProcessingService(
-        new StreamJsonReportReader(config.reportMaxVulnerabilityBytes),
-        findings,
-        logger,
-      );
-      await runFixtureSelfTest(resolve(report), service, lifecycle, reports, findings, logger);
-    });
-    return;
-  }
-
   const prisma = createPrismaClient();
   let serverPool: TrivyServerPool | undefined;
   let workers: WorkerPool | undefined;

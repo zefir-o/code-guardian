@@ -3,8 +3,5 @@ dist
 src/generated
 data
 tmp
-test
-coverage
-tsconfig.test.json
 *.log
 .env

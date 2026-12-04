@@ -1,0 +1,22 @@
+{
+  "name": "code-guardian-verification",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20.19.0 <25"
+  },
+  "scripts": {
+    "build:app": "npm --prefix ../app run build",
+    "generate-fixture": "tsx scripts/generate-fixture.ts",
+    "self-test": "npm run build:app && node --max-old-space-size=150 --max-semi-space-size=1 --import tsx src/cli-self-test.ts",
+    "test": "npm run test:typecheck && tsx --test --test-concurrency=1 test/index.ts",
+    "test:typecheck": "npm run build:app && tsc -p tsconfig.test.json",
+    "test:coverage": "npm run test:typecheck && tsx --test --experimental-test-coverage --test-concurrency=1 test/index.ts"
+  },
+  "devDependencies": {
+    "@types/node": "20.19.43",
+    "tsx": "4.23.15",
+    "typescript": "5.9.3"
+  }
+}

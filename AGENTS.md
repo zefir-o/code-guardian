@@ -21,10 +21,11 @@ The authoritative assignment details are in `docs/Backend - Gadi .pdf`.
 - `app/`: self-contained npm application package and Docker build context; local npm commands run from this directory.
 - `app/src/`: application code separated into `controller/`, `service/` (including `ports/`), `worker/`, `infrastructure/` (persistence, scanner, filesystem, Git, report, logging, and process adapters), `domain/`, and `config/`; `app/src/index.ts` is the composition root.
 - `app/prisma/`: SQLite schema and migrations for jobs, vulnerabilities, and job events.
-- `app/scripts/generate-fixture.ts`: streaming generator for Trivy-shaped reports of a configurable size.
-- `app/scripts/memory/`: WSL/Compose acceptance runner, cgroup peak/limit checks, Trivy client/DB provenance, simultaneous 10K GET/POST workloads with an external client, real API scans, negative controls, and failure-path checks.
+- `verification/scripts/generate-fixture.ts`: streaming generator for Trivy-shaped reports of a configurable size.
+- `verification/scripts/memory/`: WSL/Compose acceptance runner, cgroup peak/limit checks, Trivy client/DB provenance, simultaneous 10K GET/POST workloads with an external client, real API scans, negative controls, and failure-path checks.
+- `verification/src/`: self-test composition and disposable-database verification helpers outside the production application.
 - `app/Dockerfile`, `app/.dockerignore`, `docker-compose.yml`: digest-pinned, multi-stage Node 24/Trivy 0.77.0 image and exact-byte constrained application runtime with independent data/workspace mounts; Prisma CLI remains a production dependency for startup migrations.
-- `docker-compose.verification.yml`: optional override loaded with the root Compose file for the profiled `disk-full` service and its writable 1 MiB `/workspace` tmpfs; normal application Compose workflows do not load it.
+- `docker-compose.verification.yml`: optional override loaded with the root Compose file for the profiled `local-200m`, `local-256m`, and `disk-full` services; normal application Compose workflows do not load it.
 - `bench/Dockerfile`, `bench/.dockerignore`, `docker-compose.benchmark.yml`: digest-pinned benchmark-only Node 24 image and independent Compose project, external application network, exact 536,870,912-byte memory limit, and `benchmark-data` volume at `/bench/data`.
 - `front/Dockerfile`, `front/nginx/default.conf.template`, `docker-compose.front.yml`: digest-pinned Node build and unprivileged Nginx static runtime, SPA fallback, `/api` proxying, and unchanged host/container port behavior.
 - `bench/`: self-contained npm benchmark package and Docker build context; local benchmark npm commands run from this directory.
@@ -33,8 +34,9 @@ The authoritative assignment details are in `docs/Backend - Gadi .pdf`.
 - `bench/scripts/`: benchmark CLI, Prisma/sampler launchers, and WSL orchestration with retained evidence and scoped cleanup.
 - `bench/test/`: benchmark suites and typed helpers; `bench/test/index.ts` is the explicit cross-platform entry point.
 - `README.md`: installation, configuration, API, server-pool, routine tests, memory self-test, and benchmark execution/reporting instructions.
-- `app/test/`: persistent application unit, component, and memory regression suites; `app/test/index.ts` is the explicit cross-platform entry point, with typed shared helpers under `app/test/helpers/`.
-- `app/package.json`, `app/package-lock.json`, `app/tsconfig.json`, `app/tsconfig.test.json`: application dependencies, scripts, strict production ESM TypeScript configuration, and no-emit source/test type-checking.
+- `app/package.json`, `app/package-lock.json`, `app/tsconfig.json`: production application dependencies, scripts, and strict ESM TypeScript configuration.
+- `verification/test/`: persistent application unit, component, and memory regression suites; `verification/test/index.ts` is the explicit cross-platform entry point, with typed shared helpers under `verification/test/helpers/`.
+- `verification/package.json`, `verification/package-lock.json`, `verification/tsconfig.json`, `verification/tsconfig.test.json`: independent verification tooling, fixture/self-test commands, and strict no-emit type-checking.
 - `bench/package.json`, `bench/package-lock.json`, `bench/tsconfig.json`, `bench/tsconfig.test.json`: benchmark dependencies, scripts, strict ESM TypeScript configuration, and no-emit source/test type-checking.
 - `docs/Backend - Gadi .pdf`: assignment objectives, API contract, constraints, evaluation criteria, self-test, and submission requirements.
 - `decisions.md`: the agreed design for the service (scope, API contract, layering, persistence, scanner modes, worker pool, security, observability, verification), including assumptions and trade-offs made where the brief is ambiguous. Implementation must follow it.
@@ -100,7 +102,18 @@ npm run build
 npm start
 ```
 
-Other application commands, also run from `app/`, are `npm run dev`, `npm run prisma:generate`, `npm run generate-fixture -- <output-path> <size-in-MiB>`, `npm test`, `npm run test:typecheck`, and `npm run test:coverage`.
+Other application commands, also run from `app/`, are `npm run dev` and `npm run prisma:generate`.
+
+Install and operate the independent application-verification package from `verification/`:
+
+```sh
+cd verification
+npm ci
+npm test
+npm run test:typecheck
+```
+
+Other verification commands are `npm run test:coverage`, `npm run generate-fixture -- <output-path> <size-in-MiB>`, and `npm run self-test -- <report-path>`. The self-test builds the production application before exercising it.
 
 Install and operate the independent benchmark package from `bench/`:
 
@@ -111,20 +124,20 @@ npm run benchmark:deploy
 npm run bench -- <benchmark-options>
 ```
 
-Other benchmark commands, also run from `bench/`, are `npm run benchmark:generate`, `npm run bench:report`, `npm run bench:compare`, `npm run bench:resume`, `npm test`, and `npm run test:typecheck`. No lint or formatter script is configured in either package.
+Other benchmark commands, also run from `bench/`, are `npm run benchmark:generate`, `npm run bench:report`, `npm run bench:compare`, `npm run bench:resume`, `npm test`, and `npm run test:typecheck`. No lint or formatter script is configured in the application, verification, or benchmark packages.
 
-Generate a large fixture and run the post-build memory check from `app/` with:
+Generate a large fixture and run the verification self-test from `verification/` with:
 
 ```sh
 npm run generate-fixture -- tmp/trivy-fixture.json 525
-node --max-old-space-size=150 --max-semi-space-size=1 dist/index.js --self-test tmp/trivy-fixture.json
+npm run self-test -- tmp/trivy-fixture.json
 ```
 
 The self-test creates a Finished job in an isolated temporary SQLite database, removes it afterward, and logs finding counts and memory usage.
 
 ## Development conventions
 
-The implementation uses Node.js 20.19+ ESM, TypeScript `strict` with `noUncheckedIndexedAccess`, `.js` import specifiers in TypeScript source, and constructor/function injection. Follow these existing conventions:
+The implementation uses Node.js 20.19+ ESM, TypeScript `strict` with `noUncheckedIndexedAccess`, and constructor/function injection. Production application TypeScript uses `.js` import specifiers. The no-emit verification package permits `.ts` specifiers only for verification-local modules executed directly by native Node from the read-only Docker mount. Follow these existing conventions:
 
 - **Clean architecture is the primary goal** (see Project overview). Domain and service code must not import controller or infrastructure implementations. Application-owned contracts live in `app/src/service/ports/`; Prisma, Trivy, Fastify, Pino, filesystem, subprocess, and `stream-json` implementations stay in outer adapters. Only `app/src/index.ts` selects concrete implementations.
 - Preserve controller/service/worker separation. Workers coordinate use cases and ports without Trivy-specific scheduling; business policy belongs in domain/service code.
@@ -141,15 +154,15 @@ No formatter or linter is configured. Match the existing naming and code style, 
 
 ## Testing and verification
 
-From `app/`, run the application routine suite with `npm test`, strict source/test checking with `npm run test:typecheck`, and Node's per-file TypeScript coverage with `npm run test:coverage`. The explicit `app/test/index.ts` entry imports all application suites; keep it current when adding files. `app/tsconfig.test.json` includes `app/src/` and `app/test/` with `noEmit`, so test builds do not write into `app/dist/`.
+From `verification/`, run the application routine suite with `npm test`, strict application/verification checking with `npm run test:typecheck`, and Node's per-file TypeScript coverage with `npm run test:coverage`. The explicit `verification/test/index.ts` entry imports all application suites; keep it current when adding files. `verification/tsconfig.test.json` includes `app/src/` and `verification/` with `noEmit`, so test builds do not write test output into `app/dist/`.
 
-From `bench/`, run the independent benchmark suite with `npm test` and its strict source/test check with `npm run test:typecheck`. The explicit `bench/test/index.ts` entry imports all benchmark suites, and `bench/tsconfig.test.json` checks only benchmark sources, scripts, and tests. Neither routine suite depends on the other package's sources, generated clients, databases, or test entry points.
+From `bench/`, run the independent benchmark suite with `npm test` and its strict source/test check with `npm run test:typecheck`. The explicit `bench/test/index.ts` entry imports all benchmark suites, and `bench/tsconfig.test.json` checks only benchmark sources, scripts, and tests. The verification package intentionally exercises application source and compiled output; application production code must not import verification code. The benchmark suite remains independent of both packages' sources, generated clients, databases, and test entry points.
 
 Use `node:test`, `node:assert/strict`, and typed mocks/fakes at subprocess, clock, network, persistence, workspace, and service-port boundaries. Exercise real domain/service policy and orchestration; use real streaming-parser I/O, Fastify injection, and migration-built disposable SQLite databases where component behavior matters. Restore globals and fake clocks after each test. Routine tests must not open listening ports, invoke real Git/Trivy, touch the configured development database, retain whole expected-finding collections, or leave temporary state.
 
 The routine memory regression streams 10,001 mixed-severity findings with ignored payloads and large retained CRITICAL fields through production report processing and the real Prisma/SQLite finding store in a `--max-old-space-size=64 --max-semi-space-size=1` child. It requires exactly 2,501 CRITICAL findings, writes no batch over 500 findings or 1 MiB, reports peak sampled heap and maximum RSS, and enforces 48 MiB sampled-heap and 192 MiB RSS budgets. Incorrect counts, missing metrics, OOM, non-zero exits, and budget excess fail the test.
 
-The README-documented 525 MiB fixture self-test and WSL behavioral checks remain required acceptance layers. Through WSL Ubuntu, `bash app/scripts/memory/verify-wsl.sh all` runs the missing-accounting and OOM negative controls, simultaneous 10K GET/POST workloads with an external client, a 525 MiB fixture, two real local scans, two server-mode scans, scanner failure, a real 1 MiB clone-cap failure, and low-disk behavior under Compose's configured `mem_limit: 200000000` with swap disabled. The harness validates Docker's configured values and the kernel's page-aligned effective limit, records whole-container peak/headroom and Trivy's observed `VmHWM`, and rejects missing accounting, OOM, or any peak above the effective limit; the routine process-local memory regression and final Node RSS are not whole-container acceptance evidence. The separate `local-200m` command explicitly runs real local Git/Trivy/API scans and the 525 MiB fixture through the `verification`-profile `local-200m` Compose service at exactly 200,000,000 bytes; it does not claim Trivy generated the fixture. The separate `large-scan` command runs one real VS Code scan and is intentionally excluded from `all`; current results are documented as high-risk evidence rather than assumed passing compliance.
+The README-documented 525 MiB fixture self-test and WSL behavioral checks remain required acceptance layers. Through WSL Ubuntu, `bash verification/scripts/memory/verify-wsl.sh all` runs the missing-accounting and OOM negative controls, simultaneous 10K GET/POST workloads with an external client, a 525 MiB fixture, two real local scans, two server-mode scans, scanner failure, a real 1 MiB clone-cap failure, and low-disk behavior under Compose's configured `mem_limit: 200000000` with swap disabled. The harness validates Docker's configured values and the kernel's page-aligned effective limit, records whole-container peak/headroom and Trivy's observed `VmHWM`, and rejects missing accounting, OOM, or any peak above the effective limit; the routine process-local memory regression and final Node RSS are not whole-container acceptance evidence. The separate `local-200m` and `local-256m` commands explicitly run real local Git/Trivy/API scans and the 525 MiB fixture through their `verification`-profile Compose services at exactly 200,000,000 and 256,000,000 bytes respectively; they do not claim Trivy generated the fixture, and current peak failures must be reported rather than assumed passing. The separate `large-scan` command runs one real VS Code scan and is intentionally excluded from `all`; current results are documented as high-risk evidence rather than assumed passing compliance.
 
 Benchmark acceptance starts the app independently, then uses `bash bench/scripts/benchmark/verify-wsl.sh smoke` plus explicit mixed, capped real-scan, load, and soak commands from `README.md`. The generator runs outside the application's cgroup in `docker-compose.benchmark.yml` with its own `benchmark-data` volume. The wrapper requires an existing ready target, streams the compiled sampler through exec stdin/stdout into host evidence, mounts that evidence read-only, drains samples before reporting, and restricts cleanup to the benchmark Compose project while checking application identity/database state. All such measurements are attached-container and non-independent. Missing accounting is inconclusive, the unreachable-target failure is not a passing workload, and the eight-hour profile is routinely verified with fake-clock cycles plus a short real duration-bounded run rather than an unattended overnight claim.
 

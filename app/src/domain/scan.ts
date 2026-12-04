@@ -13,7 +13,6 @@ export const SCAN_ERROR_CODES = [
   "WORKSPACE_CLEANUP_FAILED",
   "SCAN_ABORTED",
   "SERVICE_RESTARTED",
-  "SELF_TEST_FAILED",
 ] as const;
 export type ScanErrorCode = (typeof SCAN_ERROR_CODES)[number];
 

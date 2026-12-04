@@ -62,8 +62,6 @@ COPY prisma.config.ts ./
 COPY prisma ./prisma
 COPY --from=production-dependencies /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
-COPY scripts/generate-fixture.ts ./scripts/generate-fixture.ts
-COPY scripts/memory ./scripts/memory
 
 RUN mkdir -p /app/data /workspace /home/node/.cache/trivy \
     && chown -R node:node /app/data /workspace /home/node/.cache/trivy \

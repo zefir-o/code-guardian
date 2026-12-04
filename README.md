@@ -84,7 +84,7 @@ The Compose application uses:
 - `mem_limit: 200000000` and `memswap_limit: 200000000` (no swap);
 - `SCAN_WORKERS=1` and `API_CONCURRENCY=16`;
 - `NODE_OPTIONS=--max-old-space-size=64 --max-semi-space-size=1` for the application;
-- Prisma migration commands use `--max-old-space-size=48 --max-semi-space-size=1`;
+- Prisma migration commands use `--max-old-space-size=48 --max-semi-space-size=1` in Linux/Docker and 56 MiB old space in Windows verification;
 - `TRIVY_SKIP_DB_UPDATE=true` and `TRIVY_SKIP_JAVA_DB_UPDATE=true` because the databases are already in the image.
 
 The numeric value is intentional: Compose `200m` means 200 MiB (209,715,200 bytes), whereas this configuration requests exactly 200,000,000 bytes. On the measured 4,096-byte-page WSL kernel, the effective cgroup limit is **199,999,488 bytes** after page alignment. The harness verifies both Docker's exact configured values and the effective limit.
@@ -128,7 +128,7 @@ From the repository checkout in WSL Ubuntu:
 ```sh
 wsl.exe -d Ubuntu
 cd /path/to/code-guardian
-bash app/scripts/memory/verify-wsl.sh build
+bash verification/scripts/memory/verify-wsl.sh build
 docker compose up -d app
 curl http://localhost:3000/ready
 ```
@@ -140,33 +140,36 @@ For a checkout at another location, change only the mounted repository path. The
 Run the complete suite through WSL after building:
 
 ```sh
-bash app/scripts/memory/verify-wsl.sh all
+bash verification/scripts/memory/verify-wsl.sh all
 ```
 
 Individual commands are `missing-accounting`, `negative-control`, `limits`, `http-load`, `fixture`, `local`, `local-200m`, `large-scan`, `server`, and `failures`. Results are written as structured JSON under `tmp/memory-evidence/`. Every positive workload runs in a fresh container with anonymous database and workspace volumes; `disk-full` uses its verification tmpfs instead. The runner uses cgroup v2 `memory.max`, `memory.swap.max`, and `memory.peak`, with v1 limit/swap/`memory.max_usage_in_bytes` fallbacks. Docker's OOM and exit state are checked on the host. Missing accounting, incorrect enforcement, OOM, a peak above the effective limit, incorrect results, and incomplete cleanup all fail.
 
-For an explicit local-mode profile at the stricter **200,000,000-byte** limit, run:
+For explicit local-mode profiles at **256,000,000 bytes** and the stricter **200,000,000-byte** target, run:
 
 ```sh
-bash app/scripts/memory/verify-wsl.sh build
-bash app/scripts/memory/verify-wsl.sh local-200m
+bash verification/scripts/memory/verify-wsl.sh build
+bash verification/scripts/memory/verify-wsl.sh local-256m
+bash verification/scripts/memory/verify-wsl.sh local-200m
 ```
 
-The `local-200m` service is defined in `docker-compose.verification.yml` behind the `verification` profile. It uses local Trivy mode, one scan worker, dedicated verification volumes, no published ports, and exactly 200,000,000 bytes for both memory and memory+swap. The command produces two independent evidence files under `tmp/memory-evidence/`:
+The `local-256m` and `local-200m` services are defined in `docker-compose.verification.yml` behind the `verification` profile. They use local Trivy mode, one scan worker, dedicated verification volumes, no published ports, and exact memory/memory+swap limits. Each command produces two independent evidence files under `tmp/memory-evidence/`:
 
-- `local-200m-scan.json`: two real Git clone → local Trivy → application API scans, with Git, Trivy, Node, SQLite, and helpers inside the same constrained container.
-- `fixture-200m.json`: parsing of a 525 MiB JSON report in the local-mode image under the same limit. A separate, unconstrained generator container creates the fixture first; the measured container mounts it read-only, so fixture-generation memory and write-cache pressure are excluded from the parser evidence.
+- `local-256m-scan.json` or `local-200m-scan.json`: two real Git clone → local Trivy → application API scans, with Git, Trivy, Node, SQLite, and helpers inside the same constrained container.
+- `fixture-256m.json` or `fixture-200m.json`: parsing of a 525 MiB JSON report in the local-mode image under the same limit. A separate, unconstrained generator container creates the fixture first; the measured container mounts it read-only, so fixture-generation memory and write-cache pressure are excluded from the parser evidence.
 
-These are complementary proofs: the real scans do not generate a 500 MiB report, and Trivy is idle while the synthetic fixture is parsed. The profile therefore verifies local Git/Trivy/application operation and large-report parsing under 200 MB, but does **not** claim that Trivy generated the 525 MiB fixture or that a real 500 MiB-producing scan fits.
+These are complementary proofs: the real scans do not generate a 500 MiB report, and Trivy is idle while the synthetic fixture is parsed. The profiles therefore test local Git/Trivy/application operation and large-report parsing, but do **not** claim that Trivy generated the 525 MiB fixture or that a real 500 MiB-producing scan fits.
 
-A final 2026-12-04 run of `local-200m` passed with Node 24.14.1, Git 2.39.5, Trivy 0.77.0, cgroup v2, and swap disabled. The kernel's page-aligned effective limit was 199,999,488 bytes:
+Latest 2026-12-04 results after moving verification outside `app/` are deliberately mixed and must not be summarized as blanket compliance:
 
-| Workload | Correctness | Whole-container peak | Headroom |
-| --- | --- | ---: | ---: |
-| Two real local NodeGoat scans | 12 CRITICAL each; `Finished`; cleanup | 156,012,544 bytes | 43,986,944 bytes |
-| Prepared 525 MiB fixture | 550,505,078 bytes; 16,421 CRITICAL persisted; cleanup | 128,671,744 bytes | 71,327,744 bytes |
+| Workload | Functional result | Resource result |
+| --- | --- | --- |
+| Two local scans at 200 MB | 12 CRITICAL each; `Finished`; cleanup | **Failed**: 200,257,536-byte peak; 258,048 bytes over the effective limit |
+| Two local scans at 256 MB | 12 CRITICAL each; `Finished`; cleanup | **Failed** in repeated runs; latest recorded peak was 256,131,072 bytes |
+| Prepared 525 MiB fixture at 200 MB | 16,421 CRITICAL persisted; cleanup | Passed at 199,999,488-byte effective limit; **zero headroom** |
+| Prepared 525 MiB fixture at 256 MB | 16,421 CRITICAL persisted; cleanup | Passed at 256,000,000-byte limit; **zero headroom** |
 
-The real-scan evidence recorded Trivy `VmHWM` of 123,858,944 bytes. The prepared fixture was generated outside the measured cgroup and mounted read-only. These results supersede neither the separate large-repository risks documented below nor the requirement to measure a genuinely 500 MiB-producing repository if that scenario is required.
+The fixture size was 550,505,078 bytes in each run. Filesystem page cache contributes to the whole-container peak. An experimental soft reservation did not resolve the real-scan peak failure and was removed. Earlier isolated passes are historical only; current evidence files and their `outcome` fields are authoritative.
 
 `http-load` launches 10,000 simultaneous GETs and then 10,000 simultaneous valid POSTs from a separate, unconstrained client container. Connection-limit resets are retried for a bounded period. It requires every response to be correct, every returned scan ID to be unique, and exactly 10,001 persisted jobs and `Queued` audit events including the seed. No Git/Trivy scan runs during this workload because the app uses an unavailable server pool; this isolates HTTP, queueing, and persistence memory from scanner memory.
 
@@ -175,7 +178,7 @@ The fixture command generates and parses a 525 MiB report using Node 24 directly
 `large-scan` submits one real VS Code scan by default; set `LARGE_REPOSITORY_URL` to another accepted GitHub repository. It is intentionally not part of `all` because a functional `Finished` result can still have a failing resource verdict:
 
 ```sh
-bash app/scripts/memory/verify-wsl.sh large-scan
+bash verification/scripts/memory/verify-wsl.sh large-scan
 ```
 
 For a manually managed server-mode run:
@@ -259,7 +262,7 @@ The status is exactly one of `Queued`, `Scanning`, `Finished`, or `Failed`. Fail
 {"scanId":"<uuid>","status":"Failed","errorCode":"CLONE_TIMEOUT","error":"repository clone timed out after 300000 ms"}
 ```
 
-The failure codes are `CLONE_TIMEOUT`, `CLONE_SIZE_EXCEEDED`, `CLONE_FAILED`, `SCAN_TIMEOUT`, `SCAN_FAILED`, `REPORT_PROCESSING_FAILED`, `DISK_FULL`, `WORKSPACE_PREPARATION_FAILED`, `WORKSPACE_CLEANUP_FAILED`, `SCAN_ABORTED`, `SERVICE_RESTARTED`, and `SELF_TEST_FAILED`. Non-failed results omit both failure fields. Finished results include `criticalVulnerabilities`; every finding has `VulnerabilityID`, `PkgName`, `InstalledVersion`, `FixedVersion`, `Title`, and `Severity`.
+The failure codes are `CLONE_TIMEOUT`, `CLONE_SIZE_EXCEEDED`, `CLONE_FAILED`, `SCAN_TIMEOUT`, `SCAN_FAILED`, `REPORT_PROCESSING_FAILED`, `DISK_FULL`, `WORKSPACE_PREPARATION_FAILED`, `WORKSPACE_CLEANUP_FAILED`, `SCAN_ABORTED`, and `SERVICE_RESTARTED`. Non-failed results omit both failure fields. Finished results include `criticalVulnerabilities`; every finding has `VulnerabilityID`, `PkgName`, `InstalledVersion`, `FixedVersion`, `Title`, and `Severity`.
 
 Without query parameters, the status endpoint preserves its complete streamed response. To retrieve one bounded finished-finding page instead, supply `limit` (1–500, default 500), `cursor` (a previous page's `nextCursor`), or both:
 
@@ -572,7 +575,8 @@ Troubleshooting:
 Run the application routine suite, strict test type-checking, or per-file TypeScript source coverage from `app/` with:
 
 ```sh
-cd app
+cd verification
+npm ci
 npm test
 npm run test:typecheck
 npm run test:coverage
@@ -586,7 +590,7 @@ npm test
 npm run test:typecheck
 ```
 
-Each `npm test` includes that package's test type-checking. The tests use Node.js built-in test support with the existing `tsx` and TypeScript tooling; no additional test dependency is required. The explicit `app/test/index.ts` and `bench/test/index.ts` entry points are cross-platform, and each package's `tsconfig.test.json` checks only its own sources and tests without emitting test files.
+The verification `npm test` includes strict type-checking. The tests use Node.js built-in test support with the existing `tsx` and TypeScript tooling; no additional test dependency is required. The explicit `verification/test/index.ts` and `bench/test/index.ts` entry points are cross-platform, and each package's `tsconfig.test.json` checks its verification or benchmark tests without emitting test files. Application verification builds and imports the production application but remains physically outside `app/`; the production Docker build does not contain the verification package.
 
 Unit and component tests use typed mocks or fakes only at external boundaries such as processes, clocks, network, persistence, and workspace ports. They also exercise the real streaming parser, Fastify injection, and disposable SQLite databases built with the committed migrations. Routine tests do not open network ports, invoke real Git or Trivy processes, or read or modify the configured application database. Temporary fixtures and workspaces are removed after each run.
 
@@ -596,12 +600,12 @@ This routine regression supplements rather than replaces the WSL whole-container
 
 ## 500 MiB memory self-test
 
-Generate a deterministic Trivy-shaped report (525 MiB in this example), then run the built report-processing path from `app/` with the assignment's 150 MiB old-space limit and the constrained runtime's 1 MiB semi-space setting:
+Generate a deterministic Trivy-shaped report (525 MiB in this example), then run the built report-processing path from `verification/` with the assignment's 150 MiB old-space limit and the constrained runtime's 1 MiB semi-space setting:
 
 ```sh
-cd app
+cd verification
 npm run generate-fixture -- tmp/trivy-fixture.json 525
-node --max-old-space-size=150 --max-semi-space-size=1 dist/index.js --self-test tmp/trivy-fixture.json
+npm run self-test -- tmp/trivy-fixture.json
 ```
 
 The generator streams its output to disk. The self-test uses the production `StreamJsonReportReader` and `ReportProcessingService`, creates a Finished job with the stored findings, and compares parsed and persisted totals using `FindingStore.count()` rather than loading findings. It logs finding counts and `process.memoryUsage()`.

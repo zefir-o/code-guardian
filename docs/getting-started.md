@@ -79,7 +79,7 @@ Only CRITICAL findings are returned. Remove `?limit=20` to stream the complete r
 
 ## Run the checks
 
-From `app/`, after `npm ci`:
+From `verification/`, after `npm ci`:
 
 ```sh
 npm test
@@ -88,9 +88,8 @@ npm test
 The larger streaming check creates a 525 MiB fixture and needs enough free disk space:
 
 ```sh
-npm run build
 npm run generate-fixture -- tmp/trivy-fixture.json 525
-node --max-old-space-size=150 --max-semi-space-size=1 dist/index.js --self-test tmp/trivy-fixture.json
+npm run self-test -- tmp/trivy-fixture.json
 rm tmp/trivy-fixture.json
 ```
 
