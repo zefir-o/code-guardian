@@ -118,27 +118,28 @@ test("rejects a completed clone whose on-disk size exceeds the cap", async () =>
   });
 });
 
-test("aborts an active clone when a size sample exceeds the cap", async () => {
-  const runner: CommandRunner = async ({ signal }) => new Promise<void>((_resolve, reject) => {
-    const fallback = setTimeout(() => reject(new Error("size monitor did not abort the clone")), 1_000);
-    signal?.addEventListener("abort", () => {
-      clearTimeout(fallback);
-      reject(new CommandExecutionError("repository clone aborted", "aborted"));
-    }, { once: true });
-  });
+test("does not walk during Git and rejects an oversized clone in the final check", async () => {
+  const commandFinished = deferred<void>();
+  let walkCalls = 0;
   const cloner = new GitRepositoryCloner(
     silentLogger,
     CLONE_TIMEOUT_MS,
     100,
-    runner,
-    async () => 101,
-    1,
+    async () => commandFinished.promise,
+    async () => { walkCalls += 1; return 101; },
   );
-  await assert.rejects(cloner.clone(input), (error: unknown) => {
+
+  const completion = cloner.clone(input);
+  await Promise.resolve();
+  assert.equal(walkCalls, 0);
+  commandFinished.resolve();
+
+  await assert.rejects(completion, (error: unknown) => {
     assert.ok(error instanceof ScanFailureError);
     assert.equal(error.failure.code, "CLONE_SIZE_EXCEEDED");
     return true;
   });
+  assert.equal(walkCalls, 1);
 });
 
 test("accepts a completed clone exactly at the size cap", async () => {
@@ -229,38 +230,28 @@ test("maps an active final size-walk failure to a stable clone failure", async (
   });
 });
 
-test("propagates external abort to an active command and never-resolving abort-aware walk", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+test("propagates external abort to a never-resolving final walk", async () => {
   const external = new AbortController();
   const abortCause = new Error("scan cancelled");
-  let commandSignal: AbortSignal | undefined;
+  const walkStarted = deferred<void>();
   let walkSignal: AbortSignal | undefined;
   let walkFinished = false;
-  const runner: CommandRunner = async ({ signal }) => {
-    commandSignal = signal;
-    return new Promise<void>((_resolve, reject) => {
-      signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
-    });
-  };
   const cloner = new GitRepositoryCloner(
     silentLogger,
     CLONE_TIMEOUT_MS,
     CLONE_MAX_BYTES,
-    runner,
+    async () => {},
     async (_path, { signal }) => {
       walkSignal = signal;
+      walkStarted.resolve();
       return new Promise<number>((_resolve, reject) => {
         signal.addEventListener("abort", () => reject(signal.reason), { once: true });
       }).finally(() => { walkFinished = true; });
     },
-    1,
   );
 
   const completion = cloner.clone({ ...input, signal: external.signal });
-  t.mock.timers.tick(1);
-  assert.ok(commandSignal);
-  assert.ok(walkSignal);
-  assert.equal(walkSignal, commandSignal);
+  await walkStarted.promise;
   external.abort(abortCause);
 
   await assert.rejects(completion, (error: unknown) => {
@@ -269,8 +260,7 @@ test("propagates external abort to an active command and never-resolving abort-a
     assert.equal(error.cause, abortCause);
     return true;
   });
-  assert.equal(commandSignal.aborted, true);
-  assert.equal(walkSignal.aborted, true);
+  assert.equal(walkSignal?.aborted, true);
   assert.equal(walkFinished, true);
 });
 
@@ -538,36 +528,26 @@ test("returns as soon as observed bytes exceed the cap without visiting later en
   assert.equal(yielded, 1);
 });
 
-test("runs the final walk after Git and an earlier active walk so late growth is observed", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+test("runs exactly one final walk after Git so late growth is observed", async () => {
   const commandFinished = deferred<void>();
-  const sampledWalkFinished = deferred<number>();
   let walks = 0;
   const cloner = new GitRepositoryCloner(
     silentLogger,
     CLONE_TIMEOUT_MS,
     CLONE_MAX_BYTES,
     async () => commandFinished.promise,
-    async () => {
-      walks += 1;
-      if (walks === 1) return sampledWalkFinished.promise;
-      return CLONE_MAX_BYTES + 1;
-    },
-    1,
+    async () => { walks += 1; return CLONE_MAX_BYTES + 1; },
   );
 
   const completion = cloner.clone(input);
-  t.mock.timers.tick(1);
-  assert.equal(walks, 1);
+  await Promise.resolve();
+  assert.equal(walks, 0);
   commandFinished.resolve();
-  await Promise.resolve();
-  await Promise.resolve();
-  sampledWalkFinished.resolve(CLONE_MAX_BYTES);
 
   await assert.rejects(completion, (error: unknown) => {
     assert.ok(error instanceof ScanFailureError);
     assert.equal(error.failure.code, "CLONE_SIZE_EXCEEDED");
     return true;
   });
-  assert.equal(walks, 2);
+  assert.equal(walks, 1);
 });

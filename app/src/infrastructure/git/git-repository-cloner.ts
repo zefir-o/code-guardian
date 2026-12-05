@@ -9,7 +9,6 @@ export const CLONE_TIMEOUT_MS = 5 * 60 * 1000;
 export const CLONE_MAX_BYTES = 1024 * 1024 * 1024;
 export const CLONE_MAX_WALK_ENTRIES = 1_000_000;
 export const CLONE_MAX_PENDING_DIRECTORIES = 1_024;
-const CLONE_SIZE_CHECK_INTERVAL_MS = 1_000;
 
 export interface DirectorySizeOptions {
   signal: AbortSignal;
@@ -33,10 +32,6 @@ export type DirectorySizeReader = (path: string, options: DirectorySizeOptions) 
 
 const openDirectory: DirectoryOpener = (path) => opendir(path);
 const readFileSize: FileSizeReader = async (path) => (await lstat(path)).size;
-
-function errorCode(error: unknown): unknown {
-  return typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
-}
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -156,7 +151,6 @@ export class GitRepositoryCloner implements RepositoryCloner {
     private readonly maxBytes = CLONE_MAX_BYTES,
     private readonly commandRunner: CommandRunner = runCommand,
     private readonly readDirectorySize: DirectorySizeReader = directorySize,
-    private readonly sizeCheckIntervalMs = CLONE_SIZE_CHECK_INTERVAL_MS,
     private readonly maxWalkEntries = CLONE_MAX_WALK_ENTRIES,
     private readonly maxPendingDirectories = CLONE_MAX_PENDING_DIRECTORIES,
   ) {}
@@ -180,7 +174,7 @@ export class GitRepositoryCloner implements RepositoryCloner {
     }, this.timeoutMs);
     deadline.unref();
 
-    const checkSize = async (allowMissing: boolean): Promise<void> => {
+    const checkSize = async (): Promise<void> => {
       if (controller.signal.aborted) return;
       try {
         const bytes = await this.readDirectorySize(input.destination, {
@@ -201,19 +195,11 @@ export class GitRepositoryCloner implements RepositoryCloner {
           cancel("size");
         }
       } catch (error) {
-        if (allowMissing && errorCode(error) === "ENOENT") return;
         if (controller.signal.aborted) return;
         sizeCheckError = error;
         cancel("failure", error);
       }
     };
-
-    let activeCheck: Promise<void> | undefined;
-    const monitor = setInterval(() => {
-      if (activeCheck || controller.signal.aborted) return;
-      activeCheck = checkSize(true).finally(() => { activeCheck = undefined; });
-    }, this.sizeCheckIntervalMs);
-    monitor.unref();
 
     const sizeExceeded = (bytes: number, cause?: unknown): ScanFailureError => new ScanFailureError({
       code: "CLONE_SIZE_EXCEEDED",
@@ -269,9 +255,7 @@ export class GitRepositoryCloner implements RepositoryCloner {
         },
         logger: this.logger,
       });
-      clearInterval(monitor);
-      await activeCheck;
-      await checkSize(false);
+      await checkSize();
 
       if (observedBytes !== undefined) throw sizeExceeded(observedBytes);
       if (sizeCheckError !== undefined) throw sizeCheckError;
@@ -280,9 +264,7 @@ export class GitRepositoryCloner implements RepositoryCloner {
       }
       if (cancellation === "external") throw new CommandExecutionError("repository clone aborted", "aborted");
     } catch (error) {
-      clearInterval(monitor);
       cancel("failure", error);
-      await activeCheck;
 
       if (observedBytes !== undefined) throw sizeExceeded(observedBytes, error);
       if (cancellation === "deadline") {
@@ -292,7 +274,10 @@ export class GitRepositoryCloner implements RepositoryCloner {
         }, { cause: error });
       }
       if (cancellation === "external") {
-        throw new ScanFailureError({ code: "SCAN_ABORTED", message: "repository clone aborted" }, { cause: error });
+        throw new ScanFailureError(
+          { code: "SCAN_ABORTED", message: "repository clone aborted" },
+          { cause: controller.signal.reason ?? error },
+        );
       }
       if (sizeCheckError !== undefined) {
         throw new ScanFailureError(
@@ -311,7 +296,6 @@ export class GitRepositoryCloner implements RepositoryCloner {
       }
       throw error;
     } finally {
-      clearInterval(monitor);
       clearTimeout(deadline);
       input.signal?.removeEventListener("abort", abort);
     }

@@ -99,11 +99,14 @@ them; they are no longer accepted implementation behavior.
   expansion, the 1 MiB retained-finding-page contract, worst-case JSON escaping,
   fixed scalar values, response keys, and syntax before resolvers execute.
 - **Clone size-walk cancellation and memory.** One clone-wide deadline covers
-  Git and all directory walks. Traversal has 1,000,000-entry and 1,024 queued-
-  directory bounds, stops waiting/iterating on abort, handles late filesystem
-  outcomes without continuing work, and performs a fresh final walk after Git
-  and any active sample complete. Node cannot cancel an already-issued OS
-  `opendir`/`lstat`; late resource cleanup is necessarily best-effort.
+  Git and the final directory walk. There is no recursive polling during Git;
+  one fresh walk runs after Git and before Trivy, avoiding repeated Node/Git
+  filesystem overlap. Traversal has configurable 1,000,000-entry and fixed
+  1,024 queued-directory bounds, stops waiting/iterating on abort, handles late
+  filesystem outcomes without continuing work, and observes late growth. Node
+  cannot cancel an already-issued OS `opendir`/`lstat`; late resource cleanup is
+  necessarily best-effort. Oversized data may be fully written before final
+  rejection, so early disk exhaustion protection requires an external quota.
 - **Shutdown admission and cancellation.** Shutdown closes submission
   admission and new queue claims first, starts worker/HTTP drains together,
   drains admitted submission writes before database disconnect, aborts report
@@ -324,11 +327,14 @@ them; they are no longer accepted implementation behavior.
   `all` suite exited zero: HTTP load, the 525 MiB fixture, local/server NodeGoat
   scans, negative controls, scanner failure, clone-cap enforcement, and disk-full
   behavior all passed at the exact 200,000,000-byte setting. Those workloads do
-  not include or supersede the failed large-repository attempts. The current
-  restrictive-Git candidate still OOM-killed the full Linux pipeline during
-  clone on 2026-12-06, at 696,880,075 observed bytes and a 201,777,152-byte peak
-  (1,777,664 over). Two real NodeGoat scans retained correct results but reached
-  the limit with zero headroom. Node/Git/page-cache overlap remains unresolved.
+  not include or supersede the failed large-repository attempts. The initial
+  restrictive-Git candidate OOM-killed during Linux clone. Removing active
+  polling while retaining final enforcement then completed a 2,019,042,055-byte
+  shallow clone, but Trivy subsequently OOM-killed at a 201,859,072-byte peak.
+  A Go32/GOGC10/GOMAXPROCS1 override also OOM-killed and was not adopted. Two real
+  NodeGoat scans retained correct results with final-only walking but reached
+  the limit with zero headroom. Local Trivy/Node/page-cache overlap remains
+  unresolved; the clone phase no longer fails in this run.
 
 ## Pipeline, memory, cleanup
 
@@ -365,14 +371,13 @@ them; they are no longer accepted implementation behavior.
   defaults to 300,000 ms and covers Git plus every size walk;
   `CLONE_MAX_BYTES` defaults to 1 GiB and `CLONE_MAX_ENTRIES` to 1,000,000
   directory entries. Both are operator-configurable, but safe production values
-  for particular repository classes remain unknown until measured. A streaming
-  directory walk samples the clone including `.git` every second and performs a
-  fresh final check after Git and any active sample complete. Walks stop at the
-  byte/entry caps and have a 1,024 queued-directory bound. Exceeding the byte cap
-  aborts with `CLONE_SIZE_EXCEEDED`; traversal budget excess is `CLONE_FAILED`.
-  This is an observed logical-byte cap, not an instantaneous allocated-block
-  quota: polling can overshoot, so a hard disk ceiling still requires an external
-  filesystem quota/device.
+  for particular repository classes remain unknown until measured. One fresh
+  directory walk runs after Git and before Trivy, with no recursive polling
+  during Git. Walks stop at the byte/entry caps and have a 1,024 queued-directory
+  bound. Exceeding the byte cap fails with `CLONE_SIZE_EXCEEDED`; traversal
+  budget excess is `CLONE_FAILED`. This final logical-byte/entry check does not
+  prevent temporary disk exhaustion: oversized data may be fully written before
+  rejection, so a hard ceiling requires an external filesystem quota/device.
 - Trivy execution timeout: 15 minutes. Disk-space pre-flight check before
   cloning.
 - **Bounded streaming clone is a research direction, not implemented behavior.**

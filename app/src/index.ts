@@ -120,7 +120,6 @@ export async function main(): Promise<void> {
       config.cloneMaxBytes,
       undefined,
       undefined,
-      undefined,
       config.cloneMaxEntries,
     );
     const pipeline = new ScanPipeline(lifecycle, scanner, workspaces, cloner, reports, logger);
