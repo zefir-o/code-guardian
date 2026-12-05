@@ -39,7 +39,10 @@ run_workload() {
     compose+=(-f docker-compose.yml -f docker-compose.verification.yml)
   fi
   remove_container "$name"
-  rm -f "$evidence_dir/$mode.json"
+  rm -f "$evidence_dir/$mode.json" "$evidence_dir/$mode.container.json" \
+    "$evidence_dir/$mode.api.log" "$evidence_dir/$mode.api-client.json" \
+    "$evidence_dir/$mode.process-monitor.json" "$evidence_dir/$mode.repository-facts.jsonl" \
+    "$evidence_dir/$mode.workspace-residue.json"
   set +e
   COMPOSE_PROFILES="${COMPOSE_PROFILES:-}" IMAGE_REF="$image" "${compose[@]}" run --name "$name" --no-deps --volume /app/data "${workspace_mount[@]}" "${prepared_fixture_mount[@]}" \
     --volume "$root/verification:/verification:ro" \
@@ -55,6 +58,34 @@ run_workload() {
   read -r configured_memory configured_swap oom exit_code <<<"$state"
   if docker cp "$name:$result_container_path" "$evidence_dir/$mode.json" >/dev/null 2>&1; then
     cat "$evidence_dir/$mode.json"
+  fi
+  printf '{"runnerExitCode":%s,"configuredMemory":%s,"configuredMemorySwap":%s,"oomKilled":%s,"containerExitCode":%s}\n' \
+    "$run_status" "$configured_memory" "$configured_swap" "$oom" "$exit_code" >"$evidence_dir/$mode.container.json"
+  docker cp "$name:/tmp/code-guardian-api.log" "$evidence_dir/$mode.api.log" >/dev/null 2>&1 || true
+  docker cp "$name:/tmp/code-guardian-api-evidence.json" "$evidence_dir/$mode.api-client.json" >/dev/null 2>&1 || true
+  docker cp "$name:/tmp/code-guardian-process-evidence.json" "$evidence_dir/$mode.process-monitor.json" >/dev/null 2>&1 || true
+  docker cp "$name:/tmp/large-repository-facts.jsonl" "$evidence_dir/$mode.repository-facts.jsonl" >/dev/null 2>&1 || true
+  if [[ "$mode" == "large-repository" ]]; then
+    local workspace_source workspace_residue workspace_revision repository_path
+    local workspace_apparent=0 workspace_allocated=0 workspace_files=0
+    local workspace_available=false
+    workspace_source="$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/workspace"}}{{.Source}}{{end}}{{end}}' "$name")"
+    workspace_residue="${workspace_source:+$workspace_source/code-guardian}"
+    if [[ -n "$workspace_residue" && -d "$workspace_residue" ]]; then
+      workspace_available=true
+      workspace_apparent="$(du -sb "$workspace_residue" | cut -f1)"
+      workspace_allocated="$(du -sB1 "$workspace_residue" | cut -f1)"
+      workspace_files="$(find "$workspace_residue" -type f -printf . | wc -c)"
+      for repository_path in "$workspace_residue"/*/repository; do
+        if [[ -d "$repository_path" ]]; then
+          workspace_revision="$(git -C "$repository_path" rev-parse HEAD 2>/dev/null || true)"
+          break
+        fi
+      done
+    fi
+    printf '{"available":%s,"workspaceSource":"%s","apparentBytes":%s,"allocatedBytes":%s,"regularFiles":%s,"revision":"%s"}\n' \
+      "$workspace_available" "$workspace_source" "$workspace_apparent" "$workspace_allocated" "$workspace_files" "${workspace_revision:-}" \
+      >"$evidence_dir/$mode.workspace-residue.json"
   fi
   remove_container "$name"
   if [[ "$configured_memory" != "$expected_memory" || "$configured_swap" != "$expected_memory" ]]; then
@@ -194,6 +225,25 @@ case "${1:-}" in
       REPOSITORY_URL="${LARGE_REPOSITORY_URL:-https://github.com/microsoft/vscode}" \
       bash /verification/scripts/memory/api-workload.sh local
     ;;
+  large-repository)
+    clone_max_bytes="${CLONE_MAX_BYTES:-4294967296}"
+    min_clone_bytes="${MIN_CLONE_BYTES:-1073741824}"
+    if ! [[ "$clone_max_bytes" =~ ^[0-9]+$ && "$min_clone_bytes" =~ ^[0-9]+$ ]] \
+      || (( ${#clone_max_bytes} > 16 || ${#min_clone_bytes} > 16 )) \
+      || (( 10#$clone_max_bytes > 1099511627776 || 10#$min_clone_bytes > 1099511627776 )) \
+      || (( 10#$clone_max_bytes < 10#$min_clone_bytes * 2 )); then
+      echo "large-repository requires numeric clone limits no greater than 1 TiB, with CLONE_MAX_BYTES at least twice MIN_CLONE_BYTES" >&2
+      exit 2
+    fi
+    CLONE_MAX_BYTES="$clone_max_bytes" TRIVY_MODE=local run_workload large-repository env EXPECTED_SCAN_COUNT=1 \
+      REPOSITORY_URL="${LARGE_REPOSITORY_URL:-https://github.com/torvalds/linux}" \
+      API_TIMEOUT_MS="${API_TIMEOUT_MS:-7200000}" API_PAGE_LIMIT="${API_PAGE_LIMIT:-500}" ALLOW_ZERO_CRITICAL=true \
+      LARGE_REPOSITORY_DIAGNOSTICS=true MIN_CLONE_BYTES="$min_clone_bytes" \
+      GIT_MEMORY_MITIGATION="${GIT_MEMORY_MITIGATION:-false}" \
+      GIT_SPLIT_CHECKOUT="${GIT_SPLIT_CHECKOUT:-false}" \
+      GIT_SINGLE_WORKER_CHECKOUT="${GIT_SINGLE_WORKER_CHECKOUT:-false}" \
+      bash /verification/scripts/memory/api-workload.sh local
+    ;;
   server)
     docker compose --profile server up -d --force-recreate --no-build trivy-server
     trap 'docker compose stop trivy-server >/dev/null 2>&1 || true; docker compose rm -f trivy-server >/dev/null 2>&1 || true' EXIT
@@ -226,7 +276,7 @@ case "${1:-}" in
     "$0" failures
     ;;
   *)
-    echo 'usage: verification/scripts/memory/verify-wsl.sh build|missing-accounting|negative-control|limits|http-load|fixture|local|local-200m|local-200m-scan|fixture-200m|local-256m|local-256m-scan|fixture-256m|large-scan|server|clone-limit|failures|all' >&2
+    echo 'usage: verification/scripts/memory/verify-wsl.sh build|missing-accounting|negative-control|limits|http-load|fixture|local|local-200m|local-200m-scan|fixture-200m|local-256m|local-256m-scan|fixture-256m|large-scan|large-repository|server|clone-limit|failures|all' >&2
     exit 2
     ;;
 esac

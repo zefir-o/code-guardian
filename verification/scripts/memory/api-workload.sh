@@ -7,7 +7,12 @@ expected_scan_count="${EXPECTED_SCAN_COUNT:-2}"
 log=/tmp/code-guardian-api.log
 client_evidence=/tmp/code-guardian-api-evidence.json
 monitor_result=/tmp/code-guardian-process-evidence.json
-rm -f "$log" "$client_evidence" "$monitor_result"
+large_repository_facts=/tmp/large-repository-facts.jsonl
+rm -f "$log" "$client_evidence" "$monitor_result" "$large_repository_facts"
+if [[ "${LARGE_REPOSITORY_DIAGNOSTICS:-false}" == "true" ]]; then
+  export PATH="/verification/scripts/memory/instrumented-bin:$PATH"
+  export LARGE_REPOSITORY_FACTS_PATH="$large_repository_facts"
+fi
 rm -rf /workspace/code-guardian
 
 peak_path=/sys/fs/cgroup/memory.peak
@@ -52,6 +57,9 @@ git --version
 trivy --version
 API_RESULT_PATH="$client_evidence" SCAN_COUNT="$expected_scan_count" node /verification/scripts/memory/api-client.mjs
 printf '{"stage":"scans-complete","peakBytes":%s}\n' "$(<"$peak_path")"
+if [[ "${LARGE_REPOSITORY_DIAGNOSTICS:-false}" == "true" ]]; then
+  MIN_CLONE_BYTES="${MIN_CLONE_BYTES:-0}" node /verification/scripts/memory/large-repository-summary.mjs "$log" "$large_repository_facts"
+fi
 cleanup_workload
 trap - EXIT
 
@@ -87,5 +95,5 @@ API_LOG="$log" API_RESULT_PATH="$client_evidence" MONITOR_RESULT="$monitor_resul
     ...client,
   }));
 '
-rm -f "$log" "$client_evidence" "$monitor_result"
+# Keep log/client/monitor artifacts until verify-wsl.sh copies them from the stopped container.
 rm -rf /workspace/code-guardian

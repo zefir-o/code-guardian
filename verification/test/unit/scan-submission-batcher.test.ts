@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import test from "node:test";
 
-import { ScanSubmissionOverloadError } from "../../../app/dist/service/errors.js";
+import { ScanSubmissionClosedError, ScanSubmissionOverloadError } from "../../../app/dist/service/errors.js";
 import type { AuditTrail } from "../../../app/dist/service/ports/audit-trail.js";
 import type { JobStore } from "../../../app/dist/service/ports/job-store.js";
 import type { ScanUnitOfWork } from "../../../app/dist/service/ports/unit-of-work.js";
@@ -60,6 +60,68 @@ test("persists 1,001 submissions in bounded serial transactions", async () => {
   assert.ok(submissions.every(({ status }) => status === "Queued"));
   assert.deepEqual(batches, [...Array(10).fill(100), 1]);
   assert.equal(maximumActive, 1);
+});
+
+test("stop rejects unwritten submissions and prevents all later durable submissions", async () => {
+  let transactions = 0;
+  const unitOfWork: ScanUnitOfWork = {
+    async run() {
+      transactions += 1;
+      throw new Error("shutdown must prevent the transaction");
+    },
+  };
+  const batcher = new ScanSubmissionBatcher(unitOfWork, () => "unused", silentLogger);
+  const pending = batcher.submit("https://github.com/one/repo");
+  const rejection = assert.rejects(pending, ScanSubmissionClosedError);
+
+  batcher.stop();
+  batcher.stop();
+
+  await rejection;
+  await assert.rejects(
+    batcher.submit("https://github.com/two/repo"),
+    ScanSubmissionClosedError,
+  );
+  await nextTurn();
+  assert.equal(transactions, 0);
+});
+
+test("stop prevents a dequeued batch behind an active write from starting later", async () => {
+  const started = deferred<void>();
+  const release = deferred<void>();
+  let generated = 0;
+  let transactions = 0;
+  const unitOfWork: ScanUnitOfWork = {
+    async run(work) {
+      transactions += 1;
+      started.resolve();
+      await release.promise;
+      return work({
+        jobs: transactionWith(async (input) => createJob({ id: input.id, repositoryUrl: input.repositoryUrl })),
+        audit: { async record() {} },
+      });
+    },
+  };
+  const batcher = new ScanSubmissionBatcher(unitOfWork, () => `scan-${generated++}`, silentLogger);
+  const active = batcher.submit("https://github.com/one/repo");
+  await started.promise;
+  const waiting = batcher.submit("https://github.com/two/repo");
+  const waitingRejection = assert.rejects(waiting, ScanSubmissionClosedError);
+  await nextTurn();
+
+  batcher.stop();
+  let drained = false;
+  const draining = batcher.drain().then(() => { drained = true; });
+  await nextTurn();
+  assert.equal(drained, false);
+  release.resolve();
+
+  assert.deepEqual(await active, { scanId: "scan-0", status: "Queued" });
+  await waitingRejection;
+  await draining;
+  assert.equal(drained, true);
+  assert.equal(transactions, 1);
+  assert.equal(generated, 1);
 });
 
 test("rejects every submission in a failed batch", async () => {

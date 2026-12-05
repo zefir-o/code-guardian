@@ -1,3 +1,3 @@
 export interface ReportReader {
-  readVulnerabilities(reportPath: string): AsyncIterable<unknown>;
+  readVulnerabilities(reportPath: string, signal?: AbortSignal): AsyncIterable<unknown>;
 }

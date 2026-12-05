@@ -12,7 +12,7 @@ import type { JobStore } from "../../../app/dist/service/ports/job-store.js";
 import type { ScanUnitOfWork } from "../../../app/dist/service/ports/unit-of-work.js";
 import type { ReadinessService } from "../../../app/dist/service/readiness-service.js";
 import { ScanService, type ScanPageOptions, type ScanResult } from "../../../app/dist/service/scan-service.js";
-import { createFinding, createJob, silentLogger } from "../helpers/factories.js";
+import { createFinding, createJob, deferred, silentLogger } from "../helpers/factories.js";
 
 interface GraphqlOverrides {
   apiToken?: string;
@@ -61,6 +61,12 @@ async function graphqlRequest(
     url: "/api/graphql",
     payload: { query, ...(variables ? { variables } : {}) },
   });
+}
+
+async function flushRequestTurns(): Promise<void> {
+  for (let index = 0; index < 5; index += 1) {
+    await new Promise<void>((resolve) => { setImmediate(resolve); });
+  }
 }
 
 test("GraphQL rejects malformed documents, unknown fields, and invalid variables without service calls", async (t) => {
@@ -182,6 +188,351 @@ test("GraphQL rejects excessive root fields, finding fan-out, and mutations befo
     assert.match(result.errors[0].message, new RegExp(request.expectedMessage));
   }
   assert.equal(serviceCalls, 0);
+});
+
+test("GraphQL rejects worst-case finding alias byte amplification before resolver execution", async (t) => {
+  let serviceCalls = 0;
+  const largeFinding = createFinding({ Title: "\u0000".repeat(1024 ** 2 - 512) });
+  const app = await graphqlServer(t, {
+    async getScan(scanId) {
+      serviceCalls += 1;
+      return { scanId, status: "Finished", criticalVulnerabilities: [largeFinding] };
+    },
+  });
+  const fullFindingFields = "VulnerabilityID PkgName InstalledVersion FixedVersion Title Severity";
+  const requests = [
+    {
+      query: `
+        query Amplified($limit: Int!) {
+          scan(id: "amplified", limit: $limit) { ...FindingPage }
+        }
+        fragment FindingPage on Scan {
+          criticalVulnerabilities {
+            firstTitle: Title
+            secondTitle: Title
+            thirdTitle: Title
+          }
+        }
+      `,
+      variables: { limit: 1 },
+    },
+    {
+      query: `{
+        first: scan(id: "first", limit: 1) { criticalVulnerabilities { ${fullFindingFields} } }
+        second: scan(id: "second", limit: 1) { criticalVulnerabilities { ${fullFindingFields} } }
+        third: scan(id: "third", limit: 1) { criticalVulnerabilities { ${fullFindingFields} } }
+      }`,
+    },
+  ];
+  for (const request of requests) {
+    const response = await graphqlRequest(app, request.query, request.variables);
+    assert.equal(response.statusCode, 200, response.body);
+    const result = response.json();
+    assert.equal(result.data, undefined, response.body);
+    assert.equal(result.errors[0].extensions.code, "BAD_USER_INPUT", response.body);
+    assert.match(result.errors[0].message, /estimated serialized response bytes/);
+  }
+  assert.equal(serviceCalls, 0);
+});
+
+test("GraphQL accepts small valid finding aliases and preserves their serialized values", async (t) => {
+  let serviceCalls = 0;
+  const finding = createFinding({ Title: "\u0000small\"" });
+  const app = await graphqlServer(t, {
+    async getScan(scanId, page) {
+      serviceCalls += 1;
+      assert.deepEqual(page, { limit: 1 });
+      return { scanId, status: "Finished", criticalVulnerabilities: [finding] };
+    },
+  });
+  const response = await graphqlRequest(app, `
+    query SmallAliases($limit: Int!) {
+      result: scan(id: "small", limit: $limit) { ...AliasedFindingPage }
+    }
+    fragment AliasedFindingPage on Scan {
+      criticalVulnerabilities {
+        firstTitle: Title
+        secondTitle: Title
+        VulnerabilityID
+      }
+    }
+  `, { limit: 1 });
+  assert.equal(response.statusCode, 200, response.body);
+  assert.deepEqual(response.json(), {
+    data: {
+      result: {
+        criticalVulnerabilities: [{
+          firstTitle: finding.Title,
+          secondTitle: finding.Title,
+          VulnerabilityID: finding.VulnerabilityID,
+        }],
+      },
+    },
+  });
+  assert.equal(serviceCalls, 1);
+});
+
+test("GraphQL accepts repeated fixed-value finding aliases with exact output", async (t) => {
+  let serviceCalls = 0;
+  const finding = createFinding();
+  const app = await graphqlServer(t, {
+    async getScan(scanId) {
+      serviceCalls += 1;
+      return { scanId, status: "Finished", criticalVulnerabilities: [finding] };
+    },
+  });
+  const response = await graphqlRequest(app, `{
+    scan(id: "fixed", limit: 1) {
+      criticalVulnerabilities {
+        firstSeverity: Severity
+        secondSeverity: Severity
+        thirdSeverity: Severity
+        firstType: __typename
+        secondType: __typename
+        thirdType: __typename
+      }
+    }
+  }`);
+  assert.equal(response.statusCode, 200, response.body);
+  assert.deepEqual(response.json(), {
+    data: {
+      scan: {
+        criticalVulnerabilities: [{
+          firstSeverity: "CRITICAL",
+          secondSeverity: "CRITICAL",
+          thirdSeverity: "CRITICAL",
+          firstType: "Vulnerability",
+          secondType: "Vulnerability",
+          thirdType: "Vulnerability",
+        }],
+      },
+    },
+  });
+  assert.equal(serviceCalls, 1);
+});
+
+test("GraphQL aggregate reservations exclude concurrent near-limit execution until response completion", async (t) => {
+  const finding = createFinding();
+  const sendStarted = deferred<void>();
+  const completeFirstSend = deferred<void>();
+  let blockFirstSend = true;
+  let serviceCalls = 0;
+  const app = await graphqlServer(t, {
+    async getScan(scanId) {
+      serviceCalls += 1;
+      return { scanId, status: "Finished", criticalVulnerabilities: [finding] };
+    },
+  });
+  app.addHook("onSend", async (_request, _reply, payload) => {
+    if (blockFirstSend) {
+      blockFirstSend = false;
+      sendStarted.resolve();
+      await completeFirstSend.promise;
+    }
+    return payload;
+  });
+  const query = `{
+    scan(id: "near-limit", limit: 1) {
+      criticalVulnerabilities { firstTitle: Title secondTitle: Title }
+    }
+  }`;
+  const first = graphqlRequest(app, query);
+  await sendStarted.promise;
+  const second = graphqlRequest(app, query);
+  await flushRequestTurns();
+  assert.equal(serviceCalls, 1, "the second operation must wait through first-response serialization");
+  completeFirstSend.resolve();
+  const responses = await Promise.all([first, second]);
+  for (const response of responses) {
+    assert.equal(response.statusCode, 200, response.body);
+    assert.equal(response.json().data.scan.criticalVulnerabilities[0].firstTitle, finding.Title);
+  }
+  assert.equal(serviceCalls, 2);
+});
+
+test("GraphQL response close and execution errors release aggregate reservations", async (t) => {
+  const finding = createFinding();
+  const abortedResolverStarted = deferred<void>();
+  const finishAbortedResolver = deferred<void>();
+  let serviceCalls = 0;
+  const app = await graphqlServer(t, {
+    async getScan(scanId) {
+      serviceCalls += 1;
+      if (scanId === "aborted") {
+        abortedResolverStarted.resolve();
+        await finishAbortedResolver.promise;
+      }
+      if (scanId === "failure") throw new Error("expected failure");
+      return { scanId, status: "Finished", criticalVulnerabilities: [finding] };
+    },
+  });
+  const query = (scanId: string): string => `{
+    scan(id: "${scanId}", limit: 1) {
+      criticalVulnerabilities { firstTitle: Title secondTitle: Title }
+    }
+  }`;
+  const rawRequests: Array<{ emit: (event: "close") => void }> = [];
+  let serializedResponses = 0;
+  app.addHook("onRequest", async (request) => { rawRequests.push(request.raw); });
+  app.addHook("onSend", async (_request, _reply, payload) => {
+    serializedResponses += 1;
+    return payload;
+  });
+  const aborted = graphqlRequest(app, query("aborted"));
+  await abortedResolverStarted.promise;
+  assert.ok(rawRequests[0]);
+  rawRequests[0].emit("close");
+  await assert.rejects(aborted);
+  const afterClose = graphqlRequest(app, query("after-close"));
+  await flushRequestTurns();
+  assert.equal(serviceCalls, 1, "early close must not admit work before aborted execution settles");
+  assert.equal(serializedResponses, 0);
+  finishAbortedResolver.resolve();
+  const closedResponse = await afterClose;
+  assert.equal(closedResponse.statusCode, 200, closedResponse.body);
+  assert.equal(closedResponse.json().data.scan.criticalVulnerabilities[0].secondTitle, finding.Title);
+  await flushRequestTurns();
+  assert.equal(serializedResponses, 1, "the aborted late result must not reach serialization");
+
+  const failed = await graphqlRequest(app, query("failure"));
+  assert.equal(failed.statusCode, 200, failed.body);
+  assert.equal(failed.json().errors[0].extensions.code, "INTERNAL_SERVER_ERROR");
+  const afterError = await graphqlRequest(app, query("after-error"));
+  assert.equal(afterError.statusCode, 200, afterError.body);
+  assert.equal(afterError.json().data.scan.criticalVulnerabilities[0].firstTitle, finding.Title);
+  assert.equal(serviceCalls, 4);
+  assert.equal(serializedResponses, 3);
+});
+
+test("GraphQL timeout retains capacity until execution settles and discards the late result", async (t) => {
+  const finding = createFinding();
+  const timedResolverStarted = deferred<void>();
+  const finishTimedResolver = deferred<void>();
+  let serviceCalls = 0;
+  let serializedResponses = 0;
+  const app = await graphqlServer(t, {
+    async getScan(scanId) {
+      serviceCalls += 1;
+      if (scanId === "timed-out") {
+        timedResolverStarted.resolve();
+        await finishTimedResolver.promise;
+      }
+      return { scanId, status: "Finished", criticalVulnerabilities: [finding] };
+    },
+  });
+  app.addHook("onSend", async (_request, _reply, payload) => {
+    serializedResponses += 1;
+    return payload;
+  });
+  const query = (scanId: string): string => `{
+    scan(id: "${scanId}", limit: 1) {
+      criticalVulnerabilities { firstTitle: Title secondTitle: Title }
+    }
+  }`;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const timedOut = graphqlRequest(app, query("timed-out"));
+  await timedResolverStarted.promise;
+  t.mock.timers.tick(30_000);
+  await assert.rejects(timedOut);
+  t.mock.timers.reset();
+
+  const next = graphqlRequest(app, query("after-timeout"));
+  await flushRequestTurns();
+  assert.equal(serviceCalls, 1, "timeout close must not release before execution settlement");
+  assert.equal(serializedResponses, 0);
+  finishTimedResolver.resolve();
+  const response = await next;
+  assert.equal(response.statusCode, 200, response.body);
+  await flushRequestTurns();
+  assert.equal(serviceCalls, 2);
+  assert.equal(serializedResponses, 1, "the timed-out late result must not reach serialization");
+});
+
+test("GraphQL repeated aborts coordinate execution settlement and response close", async (t) => {
+  const finding = createFinding();
+  let resolverStarted = deferred<void>();
+  let finishResolver = deferred<void>();
+  let serviceCalls = 0;
+  let serializedResponses = 0;
+  const app = await graphqlServer(t, {
+    async getScan(scanId) {
+      serviceCalls += 1;
+      if (scanId.startsWith("aborted")) {
+        resolverStarted.resolve();
+        await finishResolver.promise;
+      }
+      return { scanId, status: "Finished", criticalVulnerabilities: [finding] };
+    },
+  });
+  const rawRequests: Array<{ emit: (event: "close") => void }> = [];
+  app.addHook("onRequest", async (request) => { rawRequests.push(request.raw); });
+  app.addHook("onSend", async (_request, _reply, payload) => {
+    serializedResponses += 1;
+    return payload;
+  });
+  const query = (scanId: string): string => `{
+    scan(id: "${scanId}", limit: 1) {
+      criticalVulnerabilities { firstTitle: Title secondTitle: Title }
+    }
+  }`;
+  for (let index = 0; index < 3; index += 1) {
+    resolverStarted = deferred<void>();
+    finishResolver = deferred<void>();
+    const aborted = graphqlRequest(app, query(`aborted-${index}`));
+    await resolverStarted.promise;
+    const request = rawRequests.at(-1);
+    assert.ok(request);
+    request.emit("close");
+    await assert.rejects(aborted);
+
+    const next = graphqlRequest(app, query(`next-${index}`));
+    await flushRequestTurns();
+    assert.equal(serviceCalls, index * 2 + 1);
+    finishResolver.resolve();
+    assert.equal((await next).statusCode, 200);
+    await flushRequestTurns();
+    assert.equal(serviceCalls, index * 2 + 2);
+    assert.equal(serializedResponses, index + 1);
+  }
+});
+
+test("GraphQL bounds response-gate waiters and aborts queued requests safely", async (t) => {
+  const finding = createFinding();
+  const firstResolverStarted = deferred<void>();
+  const finishFirstResolver = deferred<void>();
+  let serviceCalls = 0;
+  const app = await graphqlServer(t, {
+    async getScan(scanId) {
+      serviceCalls += 1;
+      firstResolverStarted.resolve();
+      await finishFirstResolver.promise;
+      return { scanId, status: "Finished", criticalVulnerabilities: [finding] };
+    },
+  });
+  const query = `{
+    scan(id: "near-limit", limit: 1) {
+      criticalVulnerabilities { firstTitle: Title secondTitle: Title }
+    }
+  }`;
+  const rawRequests: Array<{ emit: (event: "close") => void }> = [];
+  app.addHook("onRequest", async (request) => { rawRequests.push(request.raw); });
+  const first = graphqlRequest(app, query);
+  await firstResolverStarted.promise;
+  const waiting = Array.from({ length: 4 }, () => graphqlRequest(app, query));
+  await flushRequestTurns();
+  const waitingRequests = rawRequests.slice(1);
+  const overloaded = await graphqlRequest(app, query);
+  assert.equal(overloaded.statusCode, 503, overloaded.body);
+  assert.equal(overloaded.headers["retry-after"], "1");
+  assert.equal(overloaded.json().errors[0].extensions.code, "SERVICE_UNAVAILABLE");
+  assert.equal(serviceCalls, 1);
+
+  for (const request of waitingRequests) request.emit("close");
+  const aborted = await Promise.allSettled(waiting);
+  assert.ok(aborted.every((result) => result.status === "rejected"));
+  finishFirstResolver.resolve();
+  assert.equal((await first).statusCode, 200);
+  assert.equal(serviceCalls, 1);
 });
 
 test("GraphQL rejects deeply nested inline and named fragments without executing resolvers", async (t) => {

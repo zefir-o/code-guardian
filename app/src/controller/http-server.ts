@@ -21,6 +21,8 @@ export async function buildHttpServer(options: HttpServerOptions): Promise<Fasti
   const app = Fastify({
     loggerInstance: options.logger,
     bodyLimit: HTTP_MAX_BODY_BYTES,
+    forceCloseConnections: "idle",
+    return503OnClosing: true,
     serverFactory: (handler) => {
       const server = createServer(handler);
       server.maxConnections = HTTP_MAX_CONNECTIONS;
@@ -50,6 +52,7 @@ export async function buildHttpServer(options: HttpServerOptions): Promise<Fasti
 
 export class FastifyWebServer implements WebServer {
   private app: FastifyInstance | undefined;
+  private closing: Promise<void> | undefined;
 
   constructor(private readonly options: HttpServerOptions) {}
 
@@ -58,7 +61,13 @@ export class FastifyWebServer implements WebServer {
     await this.app.listen({ host: "0.0.0.0", port, backlog: HTTP_LISTEN_BACKLOG });
   }
 
-  async close(): Promise<void> {
-    if (this.app) await this.app.close();
+  close(): Promise<void> {
+    if (!this.app) return Promise.resolve();
+    this.closing ??= this.app.close();
+    return this.closing;
+  }
+
+  forceClose(): void {
+    this.app?.server.closeAllConnections();
   }
 }

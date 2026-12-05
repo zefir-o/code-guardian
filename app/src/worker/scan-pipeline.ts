@@ -92,7 +92,9 @@ export class ScanPipeline {
     let stage: ScanStage = "preparation";
     let failed = false;
     try {
+      signal?.throwIfAborted();
       workspace = await this.workspaces.prepare(job.id);
+      signal?.throwIfAborted();
       stage = "clone";
       this.logger.info("repository clone stage started", { scanId: job.id });
       await this.cloner.clone({
@@ -109,7 +111,7 @@ export class ScanPipeline {
         signal,
       });
       stage = "report";
-      await this.reports.process(job.id, workspace.reportPath);
+      await this.reports.process(job.id, workspace.reportPath, signal);
     } catch (error) {
       failed = true;
       const failure = classifyFailure(error, stage, signal);

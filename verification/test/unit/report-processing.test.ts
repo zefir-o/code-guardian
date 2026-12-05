@@ -145,6 +145,42 @@ test("propagates reader failures", async () => {
   await assert.rejects(service.process("scan-1", "report.json"), failure);
 });
 
+test("cancels parsing and finding writes without consuming another report value", async () => {
+  const controller = new AbortController();
+  let receivedSignal: AbortSignal | undefined;
+  let readerFinalized = false;
+  let writes = 0;
+  const reader: ReportReader = {
+    async *readVulnerabilities(_reportPath, signal) {
+      receivedSignal = signal;
+      try {
+        yield createFinding({ VulnerabilityID: "CVE-1" });
+        yield createFinding({ VulnerabilityID: "CVE-2" });
+      } finally {
+        readerFinalized = true;
+      }
+    },
+  };
+  const store: FindingStore = {
+    async appendBatch(_scanId, _findings, signal) {
+      writes += 1;
+      assert.equal(signal, controller.signal);
+      controller.abort();
+    },
+    async getPage() { throw new Error("not used"); },
+    async count() { throw new Error("not used"); },
+  };
+  const service = new ReportProcessingService(reader, store, new RecordingLogger(), 1);
+
+  await assert.rejects(
+    service.process("scan-abort", "report.json", controller.signal),
+    { name: "AbortError" },
+  );
+  assert.equal(receivedSignal, controller.signal);
+  assert.equal(readerFinalized, true);
+  assert.equal(writes, 1);
+});
+
 test("propagates store failures and does not report successful completion", async () => {
   const failure = new Error("store failed");
   const store: FindingStore = {

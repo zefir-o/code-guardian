@@ -25,20 +25,24 @@ export class ReportProcessingService {
     }
   }
 
-  async process(scanId: string, reportPath: string): Promise<number> {
+  async process(scanId: string, reportPath: string, signal?: AbortSignal): Promise<number> {
+    signal?.throwIfAborted();
     this.logger.info("report parsing started", { scanId, reportPath });
     let batch: CriticalVulnerability[] = [];
     let batchBytes = 0;
     let stored = 0;
     let skippedMalformedCritical = 0;
     const flush = async (): Promise<void> => {
+      signal?.throwIfAborted();
       if (batch.length === 0) return;
-      await this.findings.appendBatch(scanId, batch);
+      await this.findings.appendBatch(scanId, batch, signal);
+      signal?.throwIfAborted();
       stored += batch.length;
       batch = [];
       batchBytes = 0;
     };
-    for await (const value of this.reader.readVulnerabilities(reportPath)) {
+    for await (const value of this.reader.readVulnerabilities(reportPath, signal)) {
+      signal?.throwIfAborted();
       const finding = criticalVulnerabilityFromUnknown(value);
       if (!finding) {
         if (isCriticalVulnerabilityRecord(value)) skippedMalformedCritical += 1;

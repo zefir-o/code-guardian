@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import type { ScanJob } from "../../../app/dist/domain/scan.js";
 import { RepositoryUrlPolicy } from "../../../app/dist/domain/repository-url.js";
 import { ReadinessService } from "../../../app/dist/service/readiness-service.js";
-import { InvalidRepositoryUrlError } from "../../../app/dist/service/errors.js";
+import { InvalidRepositoryUrlError, ScanSubmissionClosedError } from "../../../app/dist/service/errors.js";
 import { ScanService } from "../../../app/dist/service/scan-service.js";
 import type { AuditEventInput, AuditTrail } from "../../../app/dist/service/ports/audit-trail.js";
 import type { FindingStore } from "../../../app/dist/service/ports/finding-store.js";
@@ -82,6 +83,93 @@ test("rejects invalid repositories without starting a transaction", async () => 
     unusedJobStore(), unusedFindingStore(), unusedUnitOfWork, silentLogger, () => "unused",
   );
   await assert.rejects(service.submitScan("http://github.com/OWASP/NodeGoat"), InvalidRepositoryUrlError);
+});
+
+test("shutdown rejects new submissions and preserves already queued jobs", async () => {
+  const durableJobs: ScanJob[] = [];
+  const transactionJobs = unusedJobStore({
+    async countQueued() { return durableJobs.length; },
+    async createJob(input) {
+      const created = createJob({ id: input.id, repositoryUrl: input.repositoryUrl, status: "Queued" });
+      durableJobs.push(created);
+      return created;
+    },
+  });
+  const unitOfWork: ScanUnitOfWork = {
+    run: (work) => work({ jobs: transactionJobs, audit: { async record() {} } }),
+  };
+  const service = new ScanService(
+    unusedJobStore(),
+    unusedFindingStore(),
+    unitOfWork,
+    silentLogger,
+    () => "generated-id",
+  );
+  await service.submitScan("https://github.com/OWASP/NodeGoat");
+
+  service.shutdown();
+  service.shutdown();
+
+  await assert.rejects(
+    service.submitScan("https://github.com/OWASP/NodeGoat"),
+    ScanSubmissionClosedError,
+  );
+  assert.equal(durableJobs.length, 1);
+  assert.equal(durableJobs[0]?.status, "Queued");
+});
+
+test("shutdown aborts response finding iteration before another database page", async () => {
+  let pageReads = 0;
+  const service = new ScanService(
+    unusedJobStore({ async getJob() { return createJob({ status: "Finished" }); } }),
+    unusedFindingStore({
+      async getPage() {
+        pageReads += 1;
+        return { findings: [createFinding()], nextCursor: "500" };
+      },
+    }),
+    unusedUnitOfWork,
+    silentLogger,
+    () => "unused",
+  );
+  const result = await service.getScan("scan-1");
+  assert.ok(result?.status === "Finished");
+  assert.ok(!Array.isArray(result.criticalVulnerabilities));
+  const iterator = result.criticalVulnerabilities[Symbol.asyncIterator]();
+  assert.deepEqual(await iterator.next(), { done: false, value: createFinding() });
+
+  service.shutdown();
+
+  await assert.rejects(iterator.next(), { name: "AbortError" });
+  assert.equal(pageReads, 1);
+});
+
+test("shutdown aborts a buffered finding page before yielding its next finding", async () => {
+  const first = createFinding({ VulnerabilityID: "CVE-1" });
+  const second = createFinding({ VulnerabilityID: "CVE-2" });
+  let pageReads = 0;
+  const service = new ScanService(
+    unusedJobStore({ async getJob() { return createJob({ status: "Finished" }); } }),
+    unusedFindingStore({
+      async getPage() {
+        pageReads += 1;
+        return { findings: [first, second] };
+      },
+    }),
+    unusedUnitOfWork,
+    silentLogger,
+    () => "unused",
+  );
+  const result = await service.getScan("scan-1");
+  assert.ok(result?.status === "Finished");
+  assert.ok(!Array.isArray(result.criticalVulnerabilities));
+  const iterator = result.criticalVulnerabilities[Symbol.asyncIterator]();
+  assert.deepEqual(await iterator.next(), { done: false, value: first });
+
+  service.shutdown();
+
+  await assert.rejects(iterator.next(), { name: "AbortError" });
+  assert.equal(pageReads, 1);
 });
 
 test("returns undefined for an unknown job", async () => {

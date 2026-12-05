@@ -15,6 +15,8 @@ services:
       CODE_GUARDIAN_DATABASE_URL: ${CODE_GUARDIAN_DATABASE_URL:-file:/app/data/code-guardian.db}
       CLONE_TIMEOUT_MS: ${CLONE_TIMEOUT_MS:-300000}
       CLONE_MAX_BYTES: ${CLONE_MAX_BYTES:-1073741824}
+      CLONE_MAX_ENTRIES: ${CLONE_MAX_ENTRIES:-1000000}
+      SHUTDOWN_TIMEOUT_MS: ${SHUTDOWN_TIMEOUT_MS:-30000}
       REPORT_MAX_VULNERABILITY_BYTES: ${REPORT_MAX_VULNERABILITY_BYTES:-1048576}
       REPOSITORY_URL_PATTERNS: ${REPOSITORY_URL_PATTERNS:-https://github.com/*/*}
       TRIVY_MODE: ${TRIVY_MODE:-local}
@@ -22,11 +24,16 @@ services:
       TRIVY_TOKEN: ${TRIVY_TOKEN:-}
       TRIVY_SKIP_DB_UPDATE: "true"
       TRIVY_SKIP_JAVA_DB_UPDATE: "true"
-      NODE_OPTIONS: "--max-old-space-size=64 --max-semi-space-size=1"
+      NODE_OPTIONS: "--max-old-space-size=48 --max-semi-space-size=1"
+      GOMEMLIMIT: ${GOMEMLIMIT:-64MiB}
+      GOGC: ${GOGC:-25}
+      GOMAXPROCS: ${GOMAXPROCS:-2}
+      GODEBUG: ${GODEBUG:-madvdontneed=1}
       LOG_LEVEL: ${LOG_LEVEL:-info}
       TMPDIR: /workspace
     mem_limit: 200000000
     memswap_limit: 200000000
+    stop_grace_period: 40s
     ports:
       - "${APP_PORT:-3000}:3000"
     volumes:

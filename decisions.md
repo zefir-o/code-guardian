@@ -89,11 +89,34 @@ them; they are no longer accepted implementation behavior.
   domain, state changes and audit writes share a transactional unit of work,
   workers have no Trivy dependency, and concrete selection is centralized in
   `app/src/index.ts`.
+- **GraphQL alias response amplification.** In addition to depth, root-field,
+  finding-count, and 4,096 expanded-field limits, a conservative pre-execution
+  estimate caps each serialized response at 16 MiB. A separate weighted 16 MiB
+  aggregate reservation covers execution through serialization and raw response
+  `finish`/`close`, with four abort-aware waiters, a five-second wait deadline,
+  and a 30-second active-response timeout that destroys the socket before
+  event-driven release. Costing prices alias multiplicity, fragment/variable
+  expansion, the 1 MiB retained-finding-page contract, worst-case JSON escaping,
+  fixed scalar values, response keys, and syntax before resolvers execute.
+- **Clone size-walk cancellation and memory.** One clone-wide deadline covers
+  Git and all directory walks. Traversal has 1,000,000-entry and 1,024 queued-
+  directory bounds, stops waiting/iterating on abort, handles late filesystem
+  outcomes without continuing work, and performs a fresh final walk after Git
+  and any active sample complete. Node cannot cancel an already-issued OS
+  `opendir`/`lstat`; late resource cleanup is necessarily best-effort.
+- **Shutdown admission and cancellation.** Shutdown closes submission
+  admission and new queue claims first, starts worker/HTTP drains together,
+  drains admitted submission writes before database disconnect, aborts report
+  and response iteration, preserves queued jobs, and enforces a configurable
+  final deadline before forced connection close/process exit.
 
 ## Persistence
 
-- **SQLite via Prisma**, DB file at `app/data/code-guardian.db` relative to the repository root, migrations
-  committed. `JobStore`, `FindingStore`, and `AuditTrail` are separate
+- **SQLite via Prisma 7.10.1 and the Better SQLite 3 adapter**, DB file at
+  `app/data/code-guardian.db` relative to the repository root, with committed
+  migrations. Prisma was selected for typed models, mature migration tooling,
+  transaction orchestration, and test support—not as the source of architectural
+  replaceability. `JobStore`, `FindingStore`, and `AuditTrail` are separate
   application-owned APIs with Prisma adapters. `ScanUnitOfWork` supplies
   transaction-bound job and audit stores so every state change and its event
   commit or roll back together. PostgreSQL can replace SQLite later (required
@@ -105,9 +128,21 @@ them; they are no longer accepted implementation behavior.
   jobs resume automatically. Metadata queries never join or map findings.
 - **Persistence portability:** `PrismaFindingStore` delegates finding-page reads
   to `FindingPageQuery`, with `SqliteFindingPageQuery` owning the dialect-specific
-  SQL. A future PostgreSQL implementation can replace that strategy without
+  SQL. The service ports and this strategy—not Prisma—are the replacement
+  boundary. A future PostgreSQL implementation can replace that strategy without
   changing paging policy, but a real migration still requires provider, schema,
-  configuration, and migration work; this is not a drop-in whole-database switch.
+  configuration, dialect, transaction, and concurrency work; this is not a
+  drop-in whole-database switch.
+- **`node:sqlite` is an unadopted alternative, not a claimed saving.** Replacing
+  Prisma/Better SQLite 3 could remove the production Prisma CLI, generated client,
+  native adapter, and ADR-006 debug-history workaround, and may reduce RSS.
+  It would also require owning migrations, SQL mapping, transactions, lifecycle,
+  and dialect behavior directly. The current Node `>=20.19 <25` contract and
+  Node 20 types do not provide the desired `node:sqlite` API; the Docker runtime
+  is already Node 24, so adoption requires deliberately raising the supported
+  local Node baseline and types. Compare real service/clone/Trivy cgroup peaks
+  and run every persistence, restart, concurrency, 525 MiB, HTTP-load, and
+  large-repository acceptance before making the switch.
 - **`vulnerabilities` table** — CRITICAL findings, streamed from the report
   reader and written in batches capped at 500 items and 1 MiB. Reads use stable
   ascending numeric-ID cursors, at most 500 rows and 1 MiB per page, plus a
@@ -190,7 +225,7 @@ them; they are no longer accepted implementation behavior.
   backlog. `API_CONCURRENCY` bounds metadata/finding reads (default 16), while
   `ScanSubmissionBatcher` serializes durable submissions in transactions of at
   most 100 jobs and matching audit events. `API_MAX_QUEUED_JOBS` bounds durable
-  queued work in the same transactions. The constrained runtime uses a 64
+  queued work in the same transactions. The constrained runtime uses a 48
   MiB V8 old-space cap and an exact 200,000,000-byte cgroup/no-swap limit.
   The external-client acceptance burst retries connection-limit resets and
   verifies 10,000 correct GETs, 10,000 unique POSTs, and exact persisted counts.
@@ -213,6 +248,12 @@ them; they are no longer accepted implementation behavior.
   and Java databases as the runtime user. Compose skips runtime DB updates to
   avoid the measured download/cache peak; rebuild the image to refresh them.
   Non-container local development continues to use Trivy's normal updates.
+- **Constrained Go runtime:** Compose gives local Trivy `GOMEMLIMIT=64MiB`,
+  `GOGC=25`, `GOMAXPROCS=2`, and `GODEBUG=madvdontneed=1` by default, with
+  environment overrides for measurement. These settings trade CPU for lower
+  retained heap, prompt return of freed heap pages, and bounded runtime
+  parallelism without changing vulnerability results. The Go limit is soft and
+  does not replace the whole-container cgroup bound.
 - **Severity filtering is application policy.** The `stream-json` adapter only
   navigates and streams vulnerability values; the domain validates and selects
   exact `CRITICAL` findings, and `ReportProcessingService` batches and stores
@@ -239,6 +280,16 @@ them; they are no longer accepted implementation behavior.
   README (including a two-server example), not shipped. Servers need their
   own memory budget (can be GBs) — never co-located with this service's
   constrained pod.
+- **Local Trivy memory is outside application control.** Trivy is a separate Go
+  process with its own allocator, vulnerability-database mappings, analysis
+  caches, and file accesses. Streaming its JSON output cannot bound those
+  internals. `--parallel 1`, vulnerability-only output, disabled package listing,
+  `GOMEMLIMIT`, `GOGC`, `GOMAXPROCS`, and `GODEBUG` reduce exposure but are not a
+  hard per-process memory guarantee. The cgroup can enforce a hard ceiling only
+  by reclaiming or terminating work; it cannot make Trivy complete an arbitrarily
+  large scan. The final VS Code attempt sampled Trivy `VmHWM` at 135,823,360
+  bytes before the combined container peak failed. Server mode moves matching
+  off-box but leaves the local client, Git, report, and page cache in the pod.
 - **Trivy process memory remains a high operational risk.** Streaming only
   bounds report parsing; local Trivy, Git, Node, Prisma/SQLite, and page cache
   share the pod cgroup. Post-change real API scans of local NodeGoat, local VS
@@ -254,6 +305,30 @@ them; they are no longer accepted implementation behavior.
   mode as a memory-
   compliance workaround. Use representative measurements, appropriately sized
   isolated scan workers, and a larger pod budget where required.
+  On 2026-12-05, the 48 MiB Node/64 MiB soft Go runtime policy allowed VS Code
+  to finish with five CRITICAL findings and no OOM, but its 200,413,184-byte
+  cgroup peak still failed the effective limit by 413,696 bytes. With production
+  low-memory Git settings, the real Linux clone was OOM-killed before completion
+  at 699,278,327 observed bytes; its 201,519,104-byte peak failed by 1,519,616
+  bytes. Maximum sampled Git RSS fell from 134,447,104 to 74,727,424 bytes, but
+  that improvement is not acceptance evidence. No completed ≥1 GiB scan or
+  compliant VS Code run is claimed. A verification-only split-checkout run let
+  the no-checkout clone finish, but the separate checkout was OOM-killed with
+  exit 137 at 691,581,810 observed bytes; its 202,080,256-byte peak failed by
+  2,080,768 bytes. Split checkout isolated the failing phase but was not promoted
+  to production. Adding `checkout.workers=1` to that experiment OOM-killed the
+  Node API before completion facts were produced; the 203,083,776-byte peak
+  failed by 3,084,288 bytes and left 861,293,885 residual apparent bytes before
+  harness cleanup. This setting was not promoted either. Separately, the
+  pre-restrictive-Git 2026-12-05 standard
+  `all` suite exited zero: HTTP load, the 525 MiB fixture, local/server NodeGoat
+  scans, negative controls, scanner failure, clone-cap enforcement, and disk-full
+  behavior all passed at the exact 200,000,000-byte setting. Those workloads do
+  not include or supersede the failed large-repository attempts. The current
+  restrictive-Git candidate still OOM-killed the full Linux pipeline during
+  clone on 2026-12-06, at 696,880,075 observed bytes and a 201,777,152-byte peak
+  (1,777,664 over). Two real NodeGoat scans retained correct results but reached
+  the limit with zero headroom. Node/Git/page-cache overlap remains unresolved.
 
 ## Pipeline, memory, cleanup
 
@@ -281,16 +356,71 @@ them; they are no longer accepted implementation behavior.
   Before job recovery, single-instance startup sweeps every orphaned entry
   under the application-owned root, logs the count, and fails startup on sweep
   errors.
-- Clone: `git clone --depth 1 --single-branch`, `GIT_TERMINAL_PROMPT=0`,
-  credential helpers disabled. `CLONE_TIMEOUT_MS` defaults to 300,000 ms;
-  `CLONE_MAX_BYTES` defaults to 1 GiB. A streaming directory walk samples the
-  clone including `.git` every second and checks it again after Git exits.
-  Exceeding the cap aborts with `CLONE_SIZE_EXCEEDED`. This is an observed
-  logical-byte cap, not an instantaneous allocated-block quota: polling can
-  overshoot, so a hard disk ceiling still requires an external filesystem
-  quota/device.
+- Clone: `git clone --depth 1 --single-branch --no-tags`,
+  `GIT_TERMINAL_PROMPT=0`, credential helpers disabled. Production Git uses one
+  pack thread, 1 MiB pack-window/delta/delta-base caches, an 8 MiB packed-Git
+  limit, 4 KiB pack windows, a 1 MiB big-file threshold, and sequential checkout.
+  Pack-creation knobs are included only to match the measured restrictive profile;
+  they are not represented as received-pack guarantees. `CLONE_TIMEOUT_MS`
+  defaults to 300,000 ms and covers Git plus every size walk;
+  `CLONE_MAX_BYTES` defaults to 1 GiB and `CLONE_MAX_ENTRIES` to 1,000,000
+  directory entries. Both are operator-configurable, but safe production values
+  for particular repository classes remain unknown until measured. A streaming
+  directory walk samples the clone including `.git` every second and performs a
+  fresh final check after Git and any active sample complete. Walks stop at the
+  byte/entry caps and have a 1,024 queued-directory bound. Exceeding the byte cap
+  aborts with `CLONE_SIZE_EXCEEDED`; traversal budget excess is `CLONE_FAILED`.
+  This is an observed logical-byte cap, not an instantaneous allocated-block
+  quota: polling can overshoot, so a hard disk ceiling still requires an external
+  filesystem quota/device.
 - Trivy execution timeout: 15 minutes. Disk-space pre-flight check before
   cloning.
+- **Bounded streaming clone is a research direction, not implemented behavior.**
+  Standard Git remains the production `RepositoryCloner`. Before writing a custom
+  cloner, measure shallow support and whole-pipeline memory in maintained
+  embeddable Git implementations. A genuine replacement must implement smart
+  HTTP negotiation, shallow refs, streaming pack parsing, bounded disk-backed
+  delta/index handling, object/pack integrity verification, secure tree
+  checkout, path/symlink protection, cancellation, quotas, and cleanup. A source
+  archive or incomplete checkout is not a clone. A 5–10 MB runtime footprint is
+  an aspirational measurement target for a small native implementation, not a
+  claim about Node or an existing library; arbitrary delta chains and huge
+  objects require disk-backed processing rather than fixed-memory promises. An
+  isolated libgit2 1.9.0 depth-1/single-branch C helper was OOM-killed while
+  cloning Linux at 100,000,000 bytes/no swap on 2026-12-05: peak 114,184,192
+  bytes versus a 99,999,744-byte effective limit, with 681,435,355 incomplete
+  apparent bytes. A tuned profile disabling caches and bounding mmap/pack
+  limits still OOM-killed at 100 MB (115,658,752-byte peak). At 200,000,000
+  bytes it completed the shallow clone and full checkout without OOM at revision
+  `b95a6d4916b4ac6812a0d7b848b04d3bff185d83`, with 1,992,123,388 apparent bytes
+  and 97,307 files. Its 202,362,880-byte peak nevertheless exceeded the effective
+  limit by 2,363,392 bytes. This is not resource acceptance and does not include
+  Node or Trivy; no adoption has occurred.
+- **Restrictive standard Git was also measured in isolation.** Git 2.47.3
+  completed shallow/full-checkout Linux clones without OOM at 100 MB and 200 MB
+  using 1 MiB pack/delta caches, 4 KiB mmap windows, an 8 MiB mapped-pack limit,
+  and 1 MiB big-file threshold. The 100 MB run peaked at 107,307,008 bytes versus
+  99,999,744 effective; the 200 MB run peaked at 213,307,392 versus 199,999,488.
+  An ultra 1-byte/1 MiB variant was slower and worse (108,417,024 bytes at the
+  100 MB setting). Every run resolved revision
+  `b95a6d4916b4ac6812a0d7b848b04d3bff185d83` and produced about 1.99 GB/97,320
+  files, but every strict resource verdict failed. These isolated results contain
+  no Node/Trivy and were not promoted. Git docs also show that `pack.windowMemory`
+  and `pack.deltaCacheSize` govern pack creation, while `checkout.workers=1` is
+  already the default. See `verification/experiments/git-clone/README.md`.
+- **Gitoxide did not pass either.** A pinned gix 0.62.0 helper using depth 1,
+  `refs/heads/master`, and no tags was OOM-killed at 100,000,000 bytes/no swap
+  after indexing 103.8k objects/1.4 GB decompressed. Its 101,380,096-byte peak
+  exceeded the 99,999,744-byte effective limit by 1,380,352 bytes; checkout did
+  not complete and no revision resolved. The residual workspace was 301,636,820
+  apparent bytes/18 files. See `verification/experiments/gitoxide-clone/README.md`.
+  No implementation replacement is justified by these isolated failures.
+  Gitoxide's current controls include `--threads 1`, `pack.threads=1`,
+  `checkout.workers=1`, `GIX_PACK_CACHE_MEMORY`, `GIX_OBJECT_CACHE_MEMORY`,
+  `core.bigFileThreshold`, and `GIT_ALLOC_LIMIT`; its defaults use all cores and
+  a 96 MB pack delta-base cache. A tuned one-worker/1 MB-cache run reached
+  checkout with 680,426,532 residual bytes but still OOM-killed at a
+  102,256,640-byte peak. The C-Git packed-Git mmap settings are not applicable.
 
 ## Security posture
 
@@ -309,8 +439,12 @@ them; they are no longer accepted implementation behavior.
 - `pino` structured JSON logs to stdout (level via env); every request, job
   state transition, and external action (clone/trivy/parse/cleanup
   start+end) logged with `scanId` correlation.
-- Graceful shutdown: stop accepting work, leave `Queued` jobs in the DB,
-  finish or cleanly fail in-flight scans.
+- Graceful shutdown: stop accepting work and new claims, leave `Queued` jobs in
+  the DB, abort/drain in-flight scans and responses, then disconnect SQLite.
+  `SHUTDOWN_TIMEOUT_MS` defaults to 30,000 ms and bounds the entire cleanup;
+  the Compose `stop_grace_period` is 40 seconds so Docker does not kill the
+  process before its forced-exit deadline. Custom deployments must provide a
+  grace period exceeding the configured timeout plus a scheduling margin.
 - Unexpected errors fail the affected job and are logged — they must not
   crash the process.
 

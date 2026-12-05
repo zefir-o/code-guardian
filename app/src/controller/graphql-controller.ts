@@ -1,4 +1,4 @@
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply } from "fastify";
 import {
   buildSchema,
   execute,
@@ -27,6 +27,21 @@ const MAX_ROOT_FIELDS = 10;
 const MAX_MUTATIONS = 1;
 const MAX_OPERATION_FINDINGS = 500;
 const MAX_OPERATION_RESPONSE_FIELDS = 4_096;
+const MAX_OPERATION_RESPONSE_BYTES = 16 * 1024 ** 2;
+const MAX_AGGREGATE_RESPONSE_BYTES = MAX_OPERATION_RESPONSE_BYTES;
+const MAX_RESPONSE_WAITERS = 4;
+const RESPONSE_WAIT_TIMEOUT_MS = 5_000;
+const RESPONSE_TIMEOUT_MS = 30_000;
+const MAX_STORED_FINDING_PAGE_BYTES = 1024 ** 2;
+const MAX_JSON_STRING_ESCAPE_EXPANSION = 6;
+const GRAPHQL_RESULT_OVERHEAD_BYTES = 16;
+const VARIABLE_FINDING_FIELDS = new Set([
+  "VulnerabilityID",
+  "PkgName",
+  "InstalledVersion",
+  "FixedVersion",
+  "Title",
+]);
 const MAX_DOCUMENT_DEPTH = 50;
 
 const schema = buildSchema(`
@@ -220,6 +235,89 @@ function responseFieldCount(
   return visit([operation.selectionSet], DEFAULT_FINDING_LIMIT, true);
 }
 
+function responseByteCost(
+  operation: NonNullable<ReturnType<typeof getOperationAST>>,
+  fragments: ReadonlyMap<string, FragmentDefinitionNode>,
+  variables: Record<string, unknown> | undefined,
+): number {
+  function vulnerabilityArrayCost(
+    selectionSets: readonly SelectionSetNode[],
+    findingLimit: number,
+  ): number {
+    const fields = collectFields(selectionSets, fragments);
+    const sourceFieldMultiplicity = new Map<string, number>();
+    let responseKeyBytes = 0;
+    let variableFieldCount = 0;
+    let fixedFieldValueBytes = 0;
+    for (const [responseKey, selected] of fields) {
+      responseKeyBytes += Buffer.byteLength(responseKey) + 3;
+      const sourceName = selected[0]?.name.value;
+      if (!sourceName) continue;
+      if (!VARIABLE_FINDING_FIELDS.has(sourceName)) {
+        fixedFieldValueBytes += findingLimit * (sourceName === "Severity" ? 10 : 15);
+        continue;
+      }
+      variableFieldCount += 1;
+      const multiplicity = (sourceFieldMultiplicity.get(sourceName) ?? 0) + 1;
+      sourceFieldMultiplicity.set(sourceName, multiplicity);
+    }
+
+    // Finding pages retain at most 1 MiB across variable-length source strings.
+    // If response aliases select the same source string, the largest alias
+    // multiplicity prices the worst possible distribution of those bytes.
+    const maximumMultiplicity = Math.max(0, ...sourceFieldMultiplicity.values());
+    const stringValueBytes = MAX_STORED_FINDING_PAGE_BYTES
+      * MAX_JSON_STRING_ESCAPE_EXPANSION
+      * maximumMultiplicity;
+    const valueSyntaxBytes = 4 * variableFieldCount * findingLimit;
+    const objectBytes = findingLimit * (2 + fields.size + responseKeyBytes);
+    return 2 + findingLimit + stringValueBytes + fixedFieldValueBytes + valueSyntaxBytes + objectBytes;
+  }
+
+  function scanScalarCost(fieldName: string): number {
+    switch (fieldName) {
+      case "id": return 2 + 100 * MAX_JSON_STRING_ESCAPE_EXPANSION;
+      case "status": return 2 + 16 * MAX_JSON_STRING_ESCAPE_EXPANSION;
+      case "error": return 2 + 4_000 * MAX_JSON_STRING_ESCAPE_EXPANSION;
+      case "errorCode": return 2 + 32 * MAX_JSON_STRING_ESCAPE_EXPANSION;
+      case "nextCursor": return 2 + 16;
+      case "__typename": return 2 + 16;
+      default: return 4;
+    }
+  }
+
+  function visit(
+    selectionSets: readonly SelectionSetNode[],
+    findingLimit: number,
+    root: boolean,
+  ): number {
+    const fields = collectFields(selectionSets, fragments);
+    let cost = 2 + fields.size;
+    for (const [responseKey, selectedFields] of fields) {
+      const field = selectedFields[0];
+      if (!field) continue;
+      cost += Buffer.byteLength(responseKey) + 3;
+      const childSelectionSets = selectedFields.flatMap(
+        (selected) => selected.selectionSet ? [selected.selectionSet] : [],
+      );
+      const childFindingLimit = root && field.name.value === "scan"
+        ? requestedFindingLimit(field, operation, variables)
+        : findingLimit;
+      if (field.name.value === "criticalVulnerabilities") {
+        cost += vulnerabilityArrayCost(childSelectionSets, childFindingLimit);
+      } else if (childSelectionSets.length > 0) {
+        cost += visit(childSelectionSets, childFindingLimit, false);
+      } else {
+        cost += scanScalarCost(field.name.value);
+      }
+      if (cost > MAX_OPERATION_RESPONSE_BYTES) return cost;
+    }
+    return cost;
+  }
+
+  return GRAPHQL_RESULT_OVERHEAD_BYTES + visit([operation.selectionSet], DEFAULT_FINDING_LIMIT, true);
+}
+
 function requestedFindingLimit(
   field: FieldNode,
   operation: NonNullable<ReturnType<typeof getOperationAST>>,
@@ -282,6 +380,11 @@ function operationCostError(
       `GraphQL operations may contain at most ${MAX_OPERATION_RESPONSE_FIELDS} expanded response fields`,
     );
   }
+  if (responseByteCost(operation, fragments, variables) > MAX_OPERATION_RESPONSE_BYTES) {
+    return badUserInput(
+      `GraphQL operations may not exceed ${MAX_OPERATION_RESPONSE_BYTES} estimated serialized response bytes`,
+    );
+  }
   return undefined;
 }
 function badUserInput(message: string): GraphQLError {
@@ -300,7 +403,136 @@ function resolverError(app: FastifyInstance, error: unknown): GraphQLError {
   });
 }
 
+type ReleaseResponseReservation = () => void;
+
+interface ResponseWaiter {
+  readonly bytes: number;
+  readonly signal: AbortSignal | undefined;
+  readonly onAbort: () => void;
+  readonly resolve: (release: ReleaseResponseReservation) => void;
+  readonly reject: (error: Error) => void;
+  timeout?: NodeJS.Timeout;
+}
+
+function abortError(): Error {
+  const error = new Error("operation aborted");
+  error.name = "AbortError";
+  return error;
+}
+
+export class GraphqlResponseGate {
+  private reservedBytes = 0;
+  private accepting = true;
+  private readonly waiting: ResponseWaiter[] = [];
+
+  async acquire(bytes: number, signal: AbortSignal | undefined): Promise<ReleaseResponseReservation> {
+    if (signal?.aborted) throw abortError();
+    if (!this.accepting) throw new OperationOverloadError();
+    if (this.waiting.length === 0 && this.reservedBytes + bytes <= MAX_AGGREGATE_RESPONSE_BYTES) {
+      return this.reserve(bytes);
+    }
+    if (this.waiting.length >= MAX_RESPONSE_WAITERS) throw new OperationOverloadError();
+    return new Promise<ReleaseResponseReservation>((resolve, reject) => {
+      const waiter: ResponseWaiter = {
+        bytes,
+        signal,
+        onAbort: () => {
+          this.remove(waiter);
+          reject(abortError());
+          this.drain();
+        },
+        resolve,
+        reject,
+      };
+      this.waiting.push(waiter);
+      signal?.addEventListener("abort", waiter.onAbort, { once: true });
+      waiter.timeout = setTimeout(() => {
+        this.remove(waiter);
+        reject(new OperationOverloadError());
+        this.drain();
+      }, RESPONSE_WAIT_TIMEOUT_MS);
+      waiter.timeout.unref();
+    });
+  }
+
+  close(): void {
+    this.accepting = false;
+    const waiting = this.waiting.splice(0);
+    for (const waiter of waiting) {
+      this.cleanup(waiter);
+      waiter.reject(new OperationOverloadError());
+    }
+  }
+
+  private reserve(bytes: number): ReleaseResponseReservation {
+    this.reservedBytes += bytes;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.reservedBytes -= bytes;
+      this.drain();
+    };
+  }
+
+  private drain(): void {
+    while (this.accepting && this.waiting.length > 0) {
+      const next = this.waiting[0];
+      if (!next || this.reservedBytes + next.bytes > MAX_AGGREGATE_RESPONSE_BYTES) return;
+      this.waiting.shift();
+      this.cleanup(next);
+      next.resolve(this.reserve(next.bytes));
+    }
+  }
+
+  private remove(waiter: ResponseWaiter): void {
+    const index = this.waiting.indexOf(waiter);
+    if (index >= 0) this.waiting.splice(index, 1);
+    this.cleanup(waiter);
+  }
+
+  private cleanup(waiter: ResponseWaiter): void {
+    waiter.signal?.removeEventListener("abort", waiter.onAbort);
+    if (waiter.timeout) clearTimeout(waiter.timeout);
+  }
+}
+
+export function releaseAfterResponse(
+  reply: FastifyReply,
+  signal: AbortSignal,
+  onAbort: () => void,
+  release: ReleaseResponseReservation,
+): () => void {
+  let executionSettled = false;
+  let responseCompleted = false;
+  let released = false;
+  const releaseWhenSettled = (): void => {
+    if (released || !executionSettled || !responseCompleted) return;
+    released = true;
+    release();
+  };
+  const timeout = setTimeout(onAbort, RESPONSE_TIMEOUT_MS);
+  timeout.unref();
+  const completed = (): void => {
+    if (responseCompleted) return;
+    responseCompleted = true;
+    clearTimeout(timeout);
+    signal.removeEventListener("abort", onAbort);
+    reply.raw.off("finish", completed);
+    reply.raw.off("close", completed);
+    releaseWhenSettled();
+  };
+  reply.raw.once("finish", completed);
+  reply.raw.once("close", completed);
+  return () => {
+    executionSettled = true;
+    releaseWhenSettled();
+  };
+}
+
 export function registerGraphqlController(app: FastifyInstance, service: ScanService): void {
+  const responseGate = new GraphqlResponseGate();
+  app.addHook("onClose", async () => { responseGate.close(); });
   app.post<{ Body: GraphqlBody }>(
     "/api/graphql",
     {
@@ -319,6 +551,7 @@ export function registerGraphqlController(app: FastifyInstance, service: ScanSer
       },
     },
     async (request, reply) => {
+      let settleExecution: (() => void) | undefined;
       try {
         if (sourceExceedsDepth(request.body.query)) return { errors: [documentDepthError()] };
         const document = parse(request.body.query);
@@ -329,7 +562,29 @@ export function registerGraphqlController(app: FastifyInstance, service: ScanSer
         if (validationErrors.length > 0) return { errors: validationErrors };
         const costError = operationCostError(document, request.body.operationName, request.body.variables);
         if (costError) return { errors: [costError] };
-        return await execute({
+        const operation = getOperationAST(document, request.body.operationName);
+        if (operation) {
+          const bytes = responseByteCost(operation, collectFragments(document), request.body.variables);
+          const onAbort = (): void => {
+            if (!reply.sent) reply.hijack();
+            reply.raw.destroy();
+          };
+          request.signal.addEventListener("abort", onAbort, { once: true });
+          let release: ReleaseResponseReservation;
+          try {
+            release = await responseGate.acquire(bytes, request.signal);
+          } catch (error) {
+            request.signal.removeEventListener("abort", onAbort);
+            throw error;
+          }
+          if (request.signal.aborted || reply.raw.destroyed || reply.raw.writableEnded) {
+            request.signal.removeEventListener("abort", onAbort);
+            release();
+            throw abortError();
+          }
+          settleExecution = releaseAfterResponse(reply, request.signal, onAbort, release);
+        }
+        const result = await execute({
           schema,
           document,
           variableValues: request.body.variables,
@@ -409,10 +664,31 @@ export function registerGraphqlController(app: FastifyInstance, service: ScanSer
             },
           },
         });
+        if (request.signal.aborted || reply.raw.destroyed || reply.raw.writableEnded) {
+          if (!reply.sent) reply.hijack();
+          return reply;
+        }
+        return result;
       } catch (error) {
+        if (request.signal.aborted || reply.raw.destroyed || reply.raw.writableEnded) {
+          if (!reply.sent) reply.hijack();
+          return reply;
+        }
         if (error instanceof GraphQLError) return { errors: [error] };
+        if (error instanceof OperationOverloadError) {
+          reply.code(503).header("Retry-After", "1");
+          return {
+            errors: [new GraphQLError(error.message, { extensions: { code: "SERVICE_UNAVAILABLE" } })],
+          };
+        }
+        if (error instanceof Error && error.name === "AbortError") {
+          if (!reply.sent) reply.hijack();
+          return reply;
+        }
         if (error instanceof RangeError) return { errors: [documentDepthError()] };
         throw error;
+      } finally {
+        settleExecution?.();
       }
     },
   );

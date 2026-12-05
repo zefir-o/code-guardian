@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+real_git=/usr/bin/git
+is_clone=false
+for argument in "$@"; do
+  if [[ "$argument" == "clone" ]]; then
+    is_clone=true
+  fi
+done
+
+destination="${!#}"
+git_memory_mitigation=false
+split_checkout=false
+single_worker_checkout=false
+git_config=()
+if [[ "$is_clone" == "true" && "${GIT_MEMORY_MITIGATION:-false}" == "true" ]]; then
+  git_memory_mitigation=true
+  git_config=(
+    -c pack.threads=1
+    -c pack.windowMemory=16m
+    -c core.packedGitLimit=32m
+    -c core.packedGitWindowSize=32k
+    -c core.deltaBaseCacheLimit=16m
+  )
+fi
+if [[ "${GIT_SINGLE_WORKER_CHECKOUT:-false}" == "true" ]]; then
+  single_worker_checkout=true
+  git_config+=(-c checkout.workers=1)
+fi
+
+git_arguments=("$@")
+if [[ "$is_clone" == "true" && "${GIT_SPLIT_CHECKOUT:-false}" == "true" ]]; then
+  split_checkout=true
+  git_arguments=()
+  for argument in "$@"; do
+    git_arguments+=("$argument")
+    if [[ "$argument" == "clone" ]]; then
+      git_arguments+=(--no-checkout)
+    fi
+  done
+fi
+
+started_ns="$(date +%s%N)"
+"$real_git" "${git_config[@]}" "${git_arguments[@]}"
+status=$?
+if [[ "$split_checkout" == "true" && $status -eq 0 ]]; then
+  "$real_git" "${git_config[@]}" -C "$destination" checkout --force
+  status=$?
+fi
+finished_ns="$(date +%s%N)"
+
+if [[ "$is_clone" == "true" && -d "$destination" && -n "${LARGE_REPOSITORY_FACTS_PATH:-}" ]]; then
+  apparent_bytes="$(du -sb "$destination" | cut -f1)"
+  allocated_bytes="$(du -sB1 "$destination" | cut -f1)"
+  regular_files="$(find "$destination" -type f -printf . | wc -c)"
+  directories="$(find "$destination" -type d -printf . | wc -c)"
+  symbolic_links="$(find "$destination" -type l -printf . | wc -c)"
+  revision="$("$real_git" -C "$destination" rev-parse HEAD 2>/dev/null || true)"
+  complete=false
+  if [[ $status -eq 0 ]]; then complete=true; fi
+  printf '{"kind":"clone","revision":"%s","complete":%s,"exitCode":%s,"apparentBytes":%s,"allocatedBytes":%s,"regularFiles":%s,"directories":%s,"symbolicLinks":%s,"gitMemoryMitigation":%s,"splitCheckout":%s,"singleWorkerCheckout":%s,"elapsedMs":%s}\n' \
+    "$revision" "$complete" "$status" "$apparent_bytes" "$allocated_bytes" "$regular_files" "$directories" "$symbolic_links" "$git_memory_mitigation" "$split_checkout" "$single_worker_checkout" "$(((finished_ns - started_ns) / 1000000))" \
+    >>"$LARGE_REPOSITORY_FACTS_PATH"
+fi
+
+exit "$status"

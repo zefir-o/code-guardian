@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+real_trivy=/usr/local/bin/trivy
+report_path=
+expect_output=false
+for argument in "$@"; do
+  if [[ "$expect_output" == "true" ]]; then
+    report_path="$argument"
+    expect_output=false
+  elif [[ "$argument" == "--output" ]]; then
+    expect_output=true
+  fi
+done
+
+started_ns="$(date +%s%N)"
+"$real_trivy" "$@"
+status=$?
+finished_ns="$(date +%s%N)"
+
+if [[ $status -eq 0 && -n "$report_path" && -n "${LARGE_REPOSITORY_FACTS_PATH:-}" ]]; then
+  report_bytes="$(stat -c %s "$report_path")"
+  printf '{"kind":"trivy","reportBytes":%s,"elapsedMs":%s}\n' \
+    "$report_bytes" "$(((finished_ns - started_ns) / 1000000))" >>"$LARGE_REPOSITORY_FACTS_PATH"
+fi
+
+exit "$status"

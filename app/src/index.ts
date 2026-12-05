@@ -18,6 +18,7 @@ import { ServerTrivyScanner } from "./infrastructure/scanner/server-trivy-scanne
 import type { Logger } from "./service/ports/logger.js";
 import type { Scanner, ScannerAvailability } from "./service/ports/scanner.js";
 import type { WebServer } from "./service/ports/web-server.js";
+import { GracefulShutdown } from "./service/graceful-shutdown.js";
 import { OperationGate } from "./service/operation-gate.js";
 import { ReadinessService } from "./service/readiness-service.js";
 import { ReportProcessingService } from "./service/report-processing.js";
@@ -36,32 +37,34 @@ export async function main(): Promise<void> {
   let workers: WorkerPool | undefined;
   let app: WebServer | undefined;
 
-  const cleanup = async (phase: "startup" | "shutdown"): Promise<boolean> => {
+  const cleanup = async (): Promise<boolean> => {
     let successful = true;
     const attempt = async (resource: string, action: () => void | Promise<void>): Promise<void> => {
       try {
         await action();
       } catch (error) {
         successful = false;
-        logger.error(`${phase} cleanup failed`, {
+        logger.error("startup cleanup failed", {
           resource,
           error: error instanceof Error ? error.message : String(error),
         });
       }
     };
 
+    const closing: Promise<void>[] = [];
     if (workers) {
       const currentWorkers = workers;
-      await attempt("workers", () => currentWorkers.stop());
+      closing.push(attempt("workers", () => currentWorkers.stop()));
     }
     if (app) {
       const currentApp = app;
-      await attempt("web server", () => currentApp.close());
+      closing.push(attempt("web server", () => currentApp.close()));
     }
     if (serverPool) {
       const currentServerPool = serverPool;
-      await attempt("Trivy server pool", () => currentServerPool.stop());
+      closing.push(attempt("Trivy server pool", () => currentServerPool.stop()));
     }
+    await Promise.all(closing);
     await attempt("database", () => prisma.$disconnect());
     return successful;
   };
@@ -111,7 +114,15 @@ export async function main(): Promise<void> {
       availability = new AlwaysAvailableScanner();
     }
 
-    const cloner = new GitRepositoryCloner(logger, config.cloneTimeoutMs, config.cloneMaxBytes);
+    const cloner = new GitRepositoryCloner(
+      logger,
+      config.cloneTimeoutMs,
+      config.cloneMaxBytes,
+      undefined,
+      undefined,
+      undefined,
+      config.cloneMaxEntries,
+    );
     const pipeline = new ScanPipeline(lifecycle, scanner, workspaces, cloner, reports, logger);
     workers = new WorkerPool(config.scanWorkers, lifecycle, pipeline, logger, availability);
     const readiness = new ReadinessService(jobs, () => workers?.acceptingWork ?? false);
@@ -125,19 +136,32 @@ export async function main(): Promise<void> {
     await app.listen(config.port);
     logger.info("Code Guardian is ready", { port: config.port, workers: config.scanWorkers });
 
+    const workerPool = workers;
+    const webServer = app;
+    const gracefulShutdown = new GracefulShutdown({
+      stopAdmission: () => service.shutdown(),
+      drainSubmissions: () => submissions.drain(),
+      stopWorkers: () => workerPool.stop(),
+      closeWebServer: () => webServer.close(),
+      forceCloseWebServer: () => webServer.forceClose(),
+      stopServerPool: () => serverPool?.stop(),
+      disconnectDatabase: () => prisma.$disconnect(),
+    }, logger, config.shutdownTimeoutMs, () => {
+      // Cooperative cancellation is best-effort. A stalled stream, driver, or
+      // cleanup operation must not keep the process alive beyond the deadline.
+      process.exit(1);
+    });
+
     let shuttingDown = false;
     const shutdown = (signal: string): void => {
       if (shuttingDown) return;
       shuttingDown = true;
-      void (async () => {
-        logger.info("graceful shutdown started", { signal });
-        const successful = await cleanup("shutdown");
+      void gracefulShutdown.shutdown(signal).then((successful) => {
         if (!successful) {
           process.exitCode = 1;
-          return;
+          process.exit(1);
         }
-        logger.info("graceful shutdown completed");
-      })().catch((error: unknown) => {
+      }).catch((error: unknown) => {
         logger.error("shutdown failed", { error: error instanceof Error ? error.message : String(error) });
         process.exitCode = 1;
       });
@@ -145,7 +169,7 @@ export async function main(): Promise<void> {
     process.once("SIGTERM", () => shutdown("SIGTERM"));
     process.once("SIGINT", () => shutdown("SIGINT"));
   } catch (error) {
-    await cleanup("startup");
+    await cleanup();
     throw error;
   }
 }

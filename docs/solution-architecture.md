@@ -35,6 +35,18 @@ Client polls for Finished or Failed
 
 Git and the Trivy client currently run beside the API and share its memory. Trivy server mode moves vulnerability matching elsewhere, but Git and the client remain local. Isolated scan workers are future production work.
 
+## Clone implementation evidence
+
+Three approaches were measured against the real shallow Linux repository. **Even standard Git can be OOM-killed**, and no result below proves the complete Node + Git + Trivy pipeline is safe.
+
+| Option | Short result |
+| --- | --- |
+| Restrictive standard Git 2.47.3 | Isolated 1.99 GB clones completed without OOM at 100 MB and 200 MB, but peaks of 107.3 MB and 213.3 MB exceeded their effective limits. The combined 200 MB pipeline previously OOM-killed during clone/checkout. |
+| libgit2 1.9.0 | Default and tuned 100 MB clones OOM-killed. Tuned 200 MB completed, but its 202.4 MB peak still exceeded the limit. |
+| gitoxide 0.62.0 | Default and tuned 100 MB clones OOM-killed; tuning reached checkout but did not complete it. |
+
+Safe repository size and file-count limits are **not yet known**. Production-ready operation requires representative investigation and measurement, plus enforced configurable ceilings. `CLONE_MAX_BYTES` configures observed repository bytes; `CLONE_MAX_ENTRIES` configures directory entries visited by the size walk. Their defaults are guardrails, not proof that a repository will fit memory. See the detailed ADR-F05/F06 evidence and experiment READMEs.
+
 ## Prisma caveat
 
 Prisma 7's internal debug history can retain inserted finding data. A localized workaround clears that history after batches. It depends on Prisma internals, so Prisma upgrades must rerun the memory tests.

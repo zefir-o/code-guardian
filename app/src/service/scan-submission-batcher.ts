@@ -1,4 +1,4 @@
-import { ScanSubmissionOverloadError } from "./errors.js";
+import { ScanSubmissionClosedError, ScanSubmissionOverloadError } from "./errors.js";
 import type { IdGenerator } from "./ports/id-generator.js";
 import type { Logger } from "./ports/logger.js";
 import type { ScanUnitOfWork } from "./ports/unit-of-work.js";
@@ -22,6 +22,7 @@ export class ScanSubmissionBatcher {
   private scheduled = false;
   private writing: Promise<void> = Promise.resolve();
   private occupied = 0;
+  private accepting = true;
 
   constructor(
     private readonly unitOfWork: ScanUnitOfWork,
@@ -41,6 +42,7 @@ export class ScanSubmissionBatcher {
   }
 
   submit(repositoryUrl: string): Promise<ScanSubmission> {
+    if (!this.accepting) return Promise.reject(new ScanSubmissionClosedError());
     if (this.occupied >= this.maxPendingSubmissions) {
       return Promise.reject(new ScanSubmissionOverloadError());
     }
@@ -49,6 +51,18 @@ export class ScanSubmissionBatcher {
       this.pending.push({ repositoryUrl, resolve, reject });
       this.schedule();
     });
+  }
+
+  stop(): void {
+    if (!this.accepting) return;
+    this.accepting = false;
+    const pending = this.pending.splice(0);
+    this.occupied -= pending.length;
+    for (const request of pending) request.reject(new ScanSubmissionClosedError());
+  }
+
+  async drain(): Promise<void> {
+    await this.writing;
   }
 
   private schedule(): void {
@@ -68,6 +82,11 @@ export class ScanSubmissionBatcher {
   }
 
   private async write(batch: readonly PendingSubmission[]): Promise<void> {
+    if (!this.accepting) {
+      for (const request of batch) request.reject(new ScanSubmissionClosedError());
+      this.occupied -= batch.length;
+      return;
+    }
     try {
       const submissions = await this.unitOfWork.run(async ({ jobs, audit }) => {
         const created: ScanSubmission[] = [];

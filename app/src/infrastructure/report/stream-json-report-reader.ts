@@ -19,7 +19,7 @@ export class StreamJsonReportReader implements ReportReader {
     private readonly maxJsonDepth = 100,
   ) {}
 
-  async *readVulnerabilities(reportPath: string): AsyncGenerator<unknown> {
+  async *readVulnerabilities(reportPath: string, signal?: AbortSignal): AsyncGenerator<unknown> {
     const values = streamValues.asStream();
     const processing = pipeline(
       createReadStream(reportPath, { highWaterMark: this.readChunkBytes }),
@@ -27,6 +27,7 @@ export class StreamJsonReportReader implements ReportReader {
       parser.asStream({ maxPackedLength: this.maxVulnerabilityBytes }),
       pick.asStream({ filter: VULNERABILITY_PATH }),
       values,
+      { signal },
     );
     processing.catch(() => undefined);
     let completed = false;

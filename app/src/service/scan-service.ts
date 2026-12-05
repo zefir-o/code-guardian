@@ -48,6 +48,8 @@ export interface FinishedScanPageResult {
 export type ScanResult = ScanMetadataResult | FinishedScanResult | FinishedScanPageResult;
 
 export class ScanService {
+  private readonly shutdownController = new AbortController();
+
   constructor(
     private readonly jobs: JobStore,
     private readonly findings: FindingStore,
@@ -65,8 +67,14 @@ export class ScanService {
     return this.submissions.submit(validation.repositoryUrl);
   }
 
+  shutdown(): void {
+    this.submissions.stop();
+    this.shutdownController.abort();
+  }
+
   async getScanMetadata(scanId: string, signal?: AbortSignal): Promise<ScanMetadata | undefined> {
-    const job = await this.readOperations.run(() => this.jobs.getJob(scanId), signal);
+    const operationSignal = this.operationSignal(signal);
+    const job = await this.readOperations.run(() => this.jobs.getJob(scanId), operationSignal);
     if (!job) return undefined;
     return {
       scanId: job.id,
@@ -77,13 +85,14 @@ export class ScanService {
   }
 
   async getScan(scanId: string, page?: ScanPageOptions, signal?: AbortSignal): Promise<ScanResult | undefined> {
-    const job = await this.readOperations.run(() => this.jobs.getJob(scanId), signal);
+    const operationSignal = this.operationSignal(signal);
+    const job = await this.readOperations.run(() => this.jobs.getJob(scanId), operationSignal);
     if (!job) return undefined;
     if (job.status === "Finished") {
       if (page) {
         const result = await this.readOperations.run(
           () => this.findings.getPage(scanId, page.cursor, page.limit ?? FINDING_PAGE_SIZE),
-          signal,
+          operationSignal,
         );
         return {
           scanId: job.id,
@@ -92,7 +101,11 @@ export class ScanService {
           ...(result.nextCursor ? { nextCursor: result.nextCursor } : {}),
         };
       }
-      return { scanId: job.id, status: "Finished", criticalVulnerabilities: this.iterateFindings(scanId, signal) };
+      return {
+        scanId: job.id,
+        status: "Finished",
+        criticalVulnerabilities: this.iterateFindings(scanId, operationSignal),
+      };
     }
     return {
       scanId: job.id,
@@ -102,6 +115,10 @@ export class ScanService {
     };
   }
 
+  private operationSignal(signal: AbortSignal | undefined): AbortSignal {
+    return signal ? AbortSignal.any([signal, this.shutdownController.signal]) : this.shutdownController.signal;
+  }
+
   private async *iterateFindings(scanId: string, signal?: AbortSignal): AsyncGenerator<CriticalVulnerability> {
     let cursor: string | undefined;
     do {
@@ -109,7 +126,11 @@ export class ScanService {
         () => this.findings.getPage(scanId, cursor, FINDING_PAGE_SIZE),
         signal,
       );
-      for (const finding of page.findings) yield finding;
+      for (const finding of page.findings) {
+        signal?.throwIfAborted();
+        yield finding;
+        signal?.throwIfAborted();
+      }
       cursor = page.nextCursor;
     } while (cursor !== undefined);
   }

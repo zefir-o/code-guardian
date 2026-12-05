@@ -194,6 +194,25 @@ test("rejects a missing report file", async (t) => {
   );
 });
 
+test("aborts the parser and tears down all report streams", async (t) => {
+  const path = await report(t, {
+    Results: [{ Vulnerabilities: Array.from({ length: 100 }, (_, id) => ({ id })) }],
+  });
+  const controller = new AbortController();
+  const received: unknown[] = [];
+
+  await assert.rejects(
+    (async () => {
+      for await (const value of new StreamJsonReportReader().readVulnerabilities(path, controller.signal)) {
+        received.push(value);
+        controller.abort();
+      }
+    })(),
+    { name: "AbortError" },
+  );
+  assert.deepEqual(received, [{ id: 0 }]);
+});
+
 test("cleans up streams when the consumer terminates early", async (t) => {
   const path = await report(t, {
     Results: [{ Vulnerabilities: Array.from({ length: 100 }, (_, id) => ({ id })) }],

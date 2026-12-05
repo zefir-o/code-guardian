@@ -8,9 +8,16 @@ export class InvalidRepositoryUrlError extends Error {
 }
 
 export class ScanSubmissionOverloadError extends Error {
-  constructor() {
-    super("scan submission backlog is full");
+  constructor(message = "scan submission backlog is full") {
+    super(message);
     this.name = "ScanSubmissionOverloadError";
+  }
+}
+
+export class ScanSubmissionClosedError extends ScanSubmissionOverloadError {
+  constructor() {
+    super("scan submission is closed for shutdown");
+    this.name = "ScanSubmissionClosedError";
   }
 }
 

@@ -31,13 +31,20 @@ export class PrismaFindingStore implements FindingStore {
     }
   }
 
-  async appendBatch(scanId: string, findings: readonly CriticalVulnerability[]): Promise<void> {
+  async appendBatch(
+    scanId: string,
+    findings: readonly CriticalVulnerability[],
+    signal?: AbortSignal,
+  ): Promise<void> {
     for (let offset = 0; offset < findings.length; offset += BATCH_SIZE) {
+      signal?.throwIfAborted();
       const batch = findings.slice(offset, offset + BATCH_SIZE);
+      const data = batch.map((finding) => ({ jobId: scanId, ...finding }));
       try {
-        await runStoreOperation(this.prisma, (client) => client.vulnerability.createMany({
-          data: batch.map((finding) => ({ jobId: scanId, ...finding })),
-        }));
+        await runStoreOperation(this.prisma, (client) => {
+          signal?.throwIfAborted();
+          return client.vulnerability.createMany({ data });
+        });
       } finally {
         releasePrismaDebugHistory();
       }

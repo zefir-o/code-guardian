@@ -76,9 +76,9 @@ function pipelineHarness(overrides: HarnessOverrides = {}) {
     },
   };
   const reports = {
-    async process(scanId: string, reportPath: string): Promise<number> {
+    async process(scanId: string, reportPath: string, signal?: AbortSignal): Promise<number> {
       events.push("report");
-      return overrides.process ? overrides.process(scanId, reportPath) : 0;
+      return overrides.process ? overrides.process(scanId, reportPath, signal) : 0;
     },
   } as unknown as ReportProcessingService;
   const logger: Logger = overrides.logger ?? {
@@ -96,6 +96,35 @@ test("runs every stage in order, finalizes, and cleans up once", async () => {
   await harness.pipeline.run(job);
   assert.deepEqual(harness.events, ["prepare", "clone", "scan", "report", "cleanup", "transition:Finished"]);
   assert.equal(harness.cleanupCount(), 1);
+});
+
+test("passes the worker cancellation signal through report processing", async () => {
+  const controller = new AbortController();
+  let receivedSignal: AbortSignal | undefined;
+  const harness = pipelineHarness({
+    async process(_scanId, _reportPath, signal) {
+      receivedSignal = signal;
+      return 0;
+    },
+  });
+
+  await harness.pipeline.run(job, controller.signal);
+
+  assert.equal(receivedSignal, controller.signal);
+  assert.deepEqual(harness.transitions.map(({ update }) => update.status), ["Finished"]);
+});
+
+test("an already-aborted pipeline fails without preparing a workspace", async () => {
+  const controller = new AbortController();
+  controller.abort();
+  const harness = pipelineHarness();
+
+  await harness.pipeline.run(job, controller.signal);
+
+  assert.deepEqual(harness.events, ["transition:Failed"]);
+  const update = harness.transitions[0]?.update;
+  assert.ok(update?.status === "Failed");
+  assert.equal(update.failure.code, "SCAN_ABORTED");
 });
 
 test("does not persist Failed when logging throws after a successful Finished transition", async () => {

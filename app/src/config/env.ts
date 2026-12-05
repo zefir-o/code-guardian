@@ -15,6 +15,8 @@ export interface AppConfig {
   apiMaxQueuedJobs: number;
   cloneTimeoutMs: number;
   cloneMaxBytes: number;
+  cloneMaxEntries: number;
+  shutdownTimeoutMs: number;
   reportMaxVulnerabilityBytes: number;
   repositoryUrlPatterns: string[];
   trivyMode: TrivyMode;
@@ -106,6 +108,22 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     1024 ** 4,
     errors,
   );
+  const cloneMaxEntries = parseInteger(
+    env.CLONE_MAX_ENTRIES,
+    "CLONE_MAX_ENTRIES",
+    1_000_000,
+    1,
+    100_000_000,
+    errors,
+  );
+  const shutdownTimeoutMs = parseInteger(
+    env.SHUTDOWN_TIMEOUT_MS,
+    "SHUTDOWN_TIMEOUT_MS",
+    30_000,
+    1,
+    600_000,
+    errors,
+  );
   const reportMaxVulnerabilityBytes = parseInteger(
     env.REPORT_MAX_VULNERABILITY_BYTES,
     "REPORT_MAX_VULNERABILITY_BYTES",
@@ -145,6 +163,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     apiMaxQueuedJobs,
     cloneTimeoutMs,
     cloneMaxBytes,
+    cloneMaxEntries,
+    shutdownTimeoutMs,
     reportMaxVulnerabilityBytes,
     repositoryUrlPatterns,
     trivyMode: trivyMode as TrivyMode,

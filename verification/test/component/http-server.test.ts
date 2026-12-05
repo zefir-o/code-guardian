@@ -5,6 +5,7 @@ import pino from "../../../app/node_modules/pino/pino.js";
 import { buildHttpServer, HTTP_MAX_BODY_BYTES, HTTP_MAX_CONNECTIONS } from "../../../app/dist/controller/http-server.js";
 import { finishedResponse, FINISHED_RESPONSE_BUFFER_BYTES } from "../../../app/dist/controller/scan-controller.js";
 import type { FastifyInstance } from "../../../app/node_modules/fastify/fastify.js";
+import { GracefulShutdown } from "../../../app/dist/service/graceful-shutdown.js";
 import { InvalidRepositoryUrlError, OperationOverloadError, ScanSubmissionOverloadError } from "../../../app/dist/service/errors.js";
 import type { FindingStore } from "../../../app/dist/service/ports/finding-store.js";
 import type { JobStore } from "../../../app/dist/service/ports/job-store.js";
@@ -190,6 +191,93 @@ test("releases submission capacity after a disconnected client's persistence set
   const accepted = await app.inject({ method: "POST", url: "/api/scan", payload });
   assert.equal(accepted.statusCode, 202);
   assert.deepEqual(accepted.json(), { scanId: "scan-1", status: "Queued" });
+});
+
+test("Fastify rejects new submissions once listener close begins", async (t) => {
+  let submissions = 0;
+  const app = await httpServer(t, {
+    async submitScan() {
+      submissions += 1;
+      return { scanId: "not-created", status: "Queued" };
+    },
+  });
+
+  const closing = app.close();
+  const response = await app.inject({
+    method: "POST",
+    url: "/api/scan",
+    payload: { repositoryUrl: "https://github.com/owner/repo" },
+  });
+  await closing;
+
+  assert.equal(response.statusCode, 503);
+  assert.equal(submissions, 0);
+});
+
+test("shutdown drains an admitted disconnected-client transaction before database disconnect", async (t) => {
+  const started = deferred<void>();
+  const release = deferred<void>();
+  let transactionFinished = false;
+  let disconnects = 0;
+  const unitOfWork: ScanUnitOfWork = {
+    async run(work) {
+      started.resolve();
+      await release.promise;
+      const result = await work({
+        jobs: {
+          async createJob(input: Parameters<JobStore["createJob"]>[0]) {
+            return createJob({ id: input.id, repositoryUrl: input.repositoryUrl });
+          },
+          async countQueued() { return 0; },
+        } as JobStore,
+        audit: { async record() {} },
+      });
+      transactionFinished = true;
+      return result;
+    },
+  };
+  const submissions = new ScanSubmissionBatcher(unitOfWork, () => "disconnected-scan", silentLogger);
+  const service = new ScanService(
+    {} as JobStore,
+    {} as FindingStore,
+    unitOfWork,
+    silentLogger,
+    () => "unused",
+    undefined,
+    submissions,
+  );
+  const app = await httpServer(t, { service });
+  const disconnected = app.inject({
+    method: "POST",
+    url: "/api/scan",
+    payload: { repositoryUrl: "https://github.com/owner/repo" },
+    simulate: { end: true, split: false, error: false, close: true },
+  });
+  await started.promise;
+
+  const shutdown = new GracefulShutdown({
+    stopAdmission: () => service.shutdown(),
+    drainSubmissions: () => submissions.drain(),
+    async stopWorkers() {},
+    async closeWebServer() {},
+    forceCloseWebServer() { throw new Error("not used"); },
+    stopServerPool() {},
+    async disconnectDatabase() {
+      assert.equal(transactionFinished, true, "the admitted transaction must finish first");
+      disconnects += 1;
+    },
+  }, silentLogger, 1_000, () => assert.fail("unexpected shutdown deadline"));
+  const completion = shutdown.shutdown("SIGTERM");
+  await new Promise<void>((resolveImmediate) => setImmediate(resolveImmediate));
+  assert.equal(disconnects, 0);
+  assert.equal(transactionFinished, false);
+
+  release.resolve();
+
+  assert.equal((await disconnected).statusCode, 202);
+  assert.equal(await completion, true);
+  assert.equal(transactionFinished, true);
+  assert.equal(disconnects, 1);
 });
 
 test("keeps health public and enforces bearer authentication everywhere else", async (t) => {

@@ -157,6 +157,36 @@ test("retries pending failures before claiming more work", async () => {
   assert.deepEqual(events.slice(0, 4), ["retry-failed", "wait:1000", "retry-succeeded", "claim"]);
 });
 
+test("does not initiate a queue claim after stop while a pre-claim stage is draining", async () => {
+  const retryStarted = deferred<void>();
+  const releaseRetry = deferred<void>();
+  const queued = [createJob({ id: "durable-queued", status: "Queued" })];
+  let claims = 0;
+  const lifecycle = {
+    async claimQueuedJob(): Promise<ScanJob | undefined> {
+      claims += 1;
+      return queued.shift();
+    },
+  } as unknown as ScanLifecycle;
+  const pipeline = {
+    async retryPendingFailures(): Promise<void> {
+      retryStarted.resolve();
+      await releaseRetry.promise;
+    },
+    async run(): Promise<void> { throw new Error("not used"); },
+  } as unknown as ScanPipeline;
+  const workers = new WorkerPool(1, lifecycle, pipeline, silentLogger, available);
+  workers.start();
+  await retryStarted.promise;
+
+  const stopping = workers.stop();
+  releaseRetry.resolve();
+  await stopping;
+
+  assert.equal(claims, 0);
+  assert.equal(queued[0]?.status, "Queued");
+});
+
 test("aborts a worker waiting for scanner availability during stop", async () => {
   let waits = 0;
   const availability: ScannerAvailability = {

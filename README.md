@@ -83,9 +83,11 @@ The Compose application uses:
 
 - `mem_limit: 200000000` and `memswap_limit: 200000000` (no swap);
 - `SCAN_WORKERS=1` and `API_CONCURRENCY=16`;
-- `NODE_OPTIONS=--max-old-space-size=64 --max-semi-space-size=1` for the application;
+- `NODE_OPTIONS=--max-old-space-size=48 --max-semi-space-size=1` for the application;
+- `GOMEMLIMIT=64MiB`, `GOGC=25`, `GOMAXPROCS=2`, and `GODEBUG=madvdontneed=1` for the local Trivy Go runtime, all overridable through Compose. These trade CPU for lower retained heap and runtime concurrency. `GOMEMLIMIT` is a soft runtime target, not a hard process limit; the cgroup limit remains the enforcement boundary;
 - Prisma migration commands use `--max-old-space-size=48 --max-semi-space-size=1` in Linux/Docker and 56 MiB old space in Windows verification;
-- `TRIVY_SKIP_DB_UPDATE=true` and `TRIVY_SKIP_JAVA_DB_UPDATE=true` because the databases are already in the image.
+- `TRIVY_SKIP_DB_UPDATE=true` and `TRIVY_SKIP_JAVA_DB_UPDATE=true` because the databases are already in the image;
+- `SHUTDOWN_TIMEOUT_MS=30000` and `stop_grace_period: 40s`, allowing cooperative cancellation and cleanup to reach their final deadline before Docker forces termination.
 
 The numeric value is intentional: Compose `200m` means 200 MiB (209,715,200 bytes), whereas this configuration requests exactly 200,000,000 bytes. On the measured 4,096-byte-page WSL kernel, the effective cgroup limit is **199,999,488 bytes** after page alignment. The harness verifies both Docker's exact configured values and the effective limit.
 
@@ -160,7 +162,23 @@ The `local-256m` and `local-200m` services are defined in `docker-compose.verifi
 
 These are complementary proofs: the real scans do not generate a 500 MiB report, and Trivy is idle while the synthetic fixture is parsed. The profiles therefore test local Git/Trivy/application operation and large-report parsing, but do **not** claim that Trivy generated the 525 MiB fixture or that a real 500 MiB-producing scan fits.
 
-Latest 2026-12-04 results after moving verification outside `app/` are deliberately mixed and must not be summarized as blanket compliance:
+The 2026-12-05 pre-restrictive-Git standard-acceptance evidence is under `tmp/memory-evidence/all-final-20261205/`. The complete `all` command exited zero with that image and runtime policy:
+
+| Standard workload | Correctness | Whole-container peak | Headroom |
+| --- | --- | ---: | ---: |
+| 10K GET + 10K POST external-client load | All responses and persisted counts correct | 167,489,536 bytes | 32,509,952 bytes |
+| 525 MiB fixture | 16,421 CRITICAL processed; cleanup | 199,999,488 bytes | 0 bytes |
+| Two local NodeGoat scans | 12 CRITICAL each; Finished; cleanup | 144,826,368 bytes | 55,173,120 bytes |
+| Two server-mode NodeGoat scans | 12 CRITICAL each; Finished; cleanup | 157,523,968 bytes | 42,475,520 bytes |
+| Scanner failure | Expected `SCAN_FAILED`; cleanup | 108,126,208 bytes | 91,873,280 bytes |
+| Real 1 MiB clone cap | Expected `CLONE_SIZE_EXCEEDED`; cleanup | 109,178,880 bytes | 90,820,608 bytes |
+| Writable 1 MiB workspace | Expected preparation failure; cleanup | 105,922,560 bytes | 94,076,928 bytes |
+
+After enabling the restrictive Git profile on 2026-12-06, two real local NodeGoat scans again finished with 12 CRITICAL each and cleanup, but the peak reached **199,999,488 bytes with zero headroom** (`tmp/memory-evidence/local-restrictive-production-20261206/`). This regression does not reproduce the earlier `all` command and does not establish additional safety margin.
+
+The missing-accounting check was correctly inconclusive, and the deliberate over-limit allocation was OOM-killed with exit 137 as required. None of these standard workloads includes the separate VS Code or ≥1 GiB Linux attempts below; their failures remain authoritative for those workloads.
+
+Latest recorded 2026-12-04 profile results after moving verification outside `app/` are deliberately mixed and must not be summarized as blanket compliance:
 
 | Workload | Functional result | Resource result |
 | --- | --- | --- |
@@ -180,6 +198,26 @@ The fixture command generates and parses a 525 MiB report using Node 24 directly
 ```sh
 bash verification/scripts/memory/verify-wsl.sh large-scan
 ```
+
+`large-repository` defaults to a real shallow `torvalds/linux` scan and requires at least 1 GiB of observed clone data. It explicitly sets `CLONE_MAX_BYTES=4294967296` (4 GiB) for this workload rather than changing the production default or the 200,000,000-byte/no-swap memory limit. The API client reads bounded cursor pages without retaining all findings. `LARGE_REPOSITORY_URL`, `MIN_CLONE_BYTES`, and `CLONE_MAX_BYTES` can select another workload; the harness rejects malformed limits and requires the byte cap to be at least twice the minimum:
+
+```sh
+bash verification/scripts/memory/verify-wsl.sh large-repository
+```
+
+Both large-repository commands remain outside `all` and require functional correctness, cleanup, non-OOM termination, and an acceptable whole-container peak.
+
+Latest 2026-12-05 large-repository evidence uses the 48 MiB Node old-space cap, constrained Go runtime, and production low-memory Git configuration documented above:
+
+| Workload | Functional result | Whole-container resource result |
+| --- | --- | --- |
+| Full Linux pipeline with production restrictive Git | **OOM-killed during clone**; incomplete 696,880,075-byte observed clone | **Failed**: 201,777,152-byte peak; 1,777,664 bytes over the effective limit |
+| One real VS Code scan | 5 CRITICAL; `Finished`; cleanup; not OOM-killed | **Failed**: 200,413,184-byte peak; 413,696 bytes over the effective limit |
+| One real shallow Linux scan | **OOM-killed during clone**; incomplete 699,278,327-byte observed clone | **Failed**: 201,519,104-byte peak; 1,519,616 bytes over the effective limit |
+| Linux split-checkout experiment | No-checkout clone completed, then separate checkout was **OOM-killed with exit 137**; incomplete 691,581,810-byte observed clone | **Failed**: 202,080,256-byte peak; 2,080,768 bytes over the effective limit |
+| Linux split checkout + `checkout.workers=1` | **Node API OOM-killed during clone/checkout** before completion facts; 861,293,885 residual apparent bytes | **Failed**: 203,083,776-byte peak; 3,084,288 bytes over the effective limit |
+
+An earlier same-day VS Code run without the Go runtime policy was OOM-killed during Trivy. The final policy prevented that particular OOM and reduced the Linux run's maximum sampled Git RSS from 134,447,104 to 74,727,424 bytes, but neither result passes the strict peak check and the Linux clone did not reach the required 1 GiB. Evidence is retained under `tmp/memory-evidence/final-20261205/`, `vscode-final-git-lowmem-20261205/`, `linux-git-lowmem-20261205/`, `linux-split-checkout-20261205/`, `linux-split-single-worker-20261205/`, and `linux-restrictive-production-20261206/`. The diagnostic `gitMemoryMitigation` flag records only optional wrapper-added settings; it does not disable the production cloner's built-in low-memory arguments.
 
 For a manually managed server-mode run:
 
@@ -329,7 +367,7 @@ curl -X POST http://localhost:3000/api/graphql \
 
 For the next page, set the `cursor` variable to the returned `nextCursor`. GraphQL finished results are always bounded: `limit` defaults to 500 and accepts 1–500, while `cursor` must be a positive safe-integer decimal string. A null `limit` or `cursor` is treated as omitted. A final page returns `nextCursor: null` when selected. Metadata-only selections do not read findings, including for `Finished` scans. `Queued`, `Scanning`, and `Failed` finding-page queries have `criticalVulnerabilities: null`; failed scans expose `error` and `errorCode` when available.
 
-Each GraphQL operation may contain at most 10 root fields and one `submitScan` mutation. Finding-page selections across all `scan` fields and nested `criticalVulnerabilities` aliases share a budget of 500 findings per operation. Expanded response fields, including aliases and fragment selections, are limited to 4,096; each requested finding multiplies its selected vulnerability fields. Documents may not exceed nesting depth 50, including fragment references. Requests exceeding these limits are rejected before execution.
+Each GraphQL operation may contain at most 10 root fields and one `submitScan` mutation. Finding-page selections across all `scan` fields and nested `criticalVulnerabilities` aliases share a budget of 500 findings per operation. Expanded response fields, including aliases and fragment selections, are limited to 4,096; each requested finding multiplies its selected vulnerability fields. A conservative pre-execution estimate limits each serialized response to 16 MiB, including alias multiplicity, the 1 MiB retained-finding-page contract, JSON string escaping, response keys, and syntax. A separate 16 MiB aggregate budget covers all in-flight GraphQL operations from execution through response serialization and socket `finish`/`close`; at most four requests wait, for at most five seconds, and excess work returns 503. Active responses time out after 30 seconds and are destroyed before their reservations release on socket closure. Documents may not exceed nesting depth 50, including fragment references. Requests exceeding these limits are rejected before execution.
 
 Malformed documents, unknown fields, and invalid variables return standard GraphQL `errors` without executing the operation. Resolver errors use `extensions.code`: `BAD_USER_INPUT` for repository, ID, pagination, or operation-cost input, `NOT_FOUND` when `data.scan` is null for an unknown ID, and `INTERNAL_SERVER_ERROR` for sanitized unexpected failures. An overloaded `submitScan` mutation returns HTTP 503 with `Retry-After: 1`, `data: null`, and a `scan submission backlog is full` GraphQL error with `extensions.code: SERVICE_UNAVAILABLE`. When `API_TOKEN` is configured, add `Authorization: Bearer <API_TOKEN>` to GraphQL requests just as for REST and readiness requests.
 
@@ -352,6 +390,8 @@ When `API_TOKEN` is set, every endpoint except `GET /health` requires `Authoriza
 | `API_MAX_QUEUED_JOBS` | `100000` | Maximum durable `Queued` jobs, checked transactionally during submission, from 1 to 1,000,000. |
 | `CLONE_TIMEOUT_MS` | `300000` | Clone deadline in milliseconds, from 1,000 to 86,400,000. |
 | `CLONE_MAX_BYTES` | `1073741824` | Maximum observed clone size in bytes (1 GiB), from 1 MiB to 1 TiB; includes `.git`. |
+| `CLONE_MAX_ENTRIES` | `1000000` | Maximum directory entries visited by clone size checks, including files, directories, and links; configurable from 1 to 100,000,000. Safe production values must be measured per repository class. |
+| `SHUTDOWN_TIMEOUT_MS` | `30000` | End-to-end graceful-shutdown deadline in milliseconds, from 1 to 600,000. The process exits with code 1 if cooperative draining stalls beyond this deadline. |
 | `REPORT_MAX_VULNERABILITY_BYTES` | `1048576` | Maximum raw JSON bytes per vulnerability (1 MiB), from 1 byte to 1 GiB; enforced before parsing. |
 | `REPOSITORY_URL_PATTERNS` | `https://github.com/*/*` | Comma-separated HTTPS host/path allowlist patterns for submitted repositories. |
 | `TRIVY_MODE` | `local` | `local` or `server`. |
@@ -383,13 +423,13 @@ Before recovering jobs or starting workers, startup removes every orphaned entry
 
 Each job uses `os.tmpdir()/code-guardian/<scanId>/`. The pipeline checks free disk space before cloning, uses a shallow non-interactive Git clone, gives Trivy a 15-minute timeout, and removes the whole workspace in `finally` on success or failure. Clone and scanner commands use argument arrays with no shell. `CLONE_TIMEOUT_MS` configures the clone deadline.
 
-`CLONE_MAX_BYTES` is enforced by a once-per-second directory walk during cloning and again after Git exits. Oversize clones abort with `CLONE_SIZE_EXCEEDED`; the walk streams directory entries and counts logical file bytes, including `.git`. Polling cannot prevent a fast writer from temporarily exceeding the observed byte cap, and logical bytes are not allocated disk blocks. Use an externally enforced workspace filesystem quota when a hard instantaneous disk ceiling is required.
+`CLONE_MAX_BYTES` is enforced by a once-per-second directory walk during cloning and a fresh final walk after Git and any active sample have completed. The clone-wide deadline covers Git and every size walk. Traversal is abortable between filesystem operations, stops waiting on stalled operations at abort/deadline, consumes late outcomes, and closes late-opened directories best-effort; Node cannot cancel an already-issued OS `opendir`/`lstat` syscall. Each walk accepts at most 1,000,000 entries and retains at most 1,024 queued directory paths, rejecting excess with `CLONE_FAILED`. Oversize clones abort with `CLONE_SIZE_EXCEEDED`; the walk counts logical file bytes, including `.git`, and returns as soon as the cap is exceeded. Polling cannot prevent a fast writer from temporarily exceeding the observed byte cap, and logical bytes are not allocated disk blocks. Use an externally enforced workspace filesystem quota when a hard instantaneous disk ceiling is required.
 
 The report reader composes `stream-json`'s parser, `pick` with an exact `Results.<index>.Vulnerabilities.<index>` path filter, and `streamValues`. Before the parser can materialize data, a streaming transform enforces `REPORT_MAX_VULNERABILITY_BYTES` against each raw JSON string, key, and number, as well as each individual `Results.<index>.Vulnerabilities.<index>` value, including nested containers and syntax. The parser's own packed-value limit is also set to the same ceiling as defense in depth. These are scalar and per-vulnerability limits, not a whole-report limit; an oversized value is never emitted and fails the scan with `REPORT_PROCESSING_FAILED`. Node's stream pipeline supplies backpressure and cleans up on malformed input or early consumer exit. The application report service performs domain filtering for `Severity === "CRITICAL"` and writes batches capped at 500 findings and 1 MiB of retained data. Malformed CRITICAL records are skipped rather than failing the job; the `report parsing completed` log includes `skippedMalformedCritical` alongside `stored`. Invalid JSON and reader/storage failures still fail the scan. The pipeline never calls `fs.readFile` or `JSON.parse` on report content.
 
 Status polls read only job metadata. Unparameterized finished responses retrieve findings in stable cursor pages capped at 500 records and 1 MiB of retained data, then stream the existing full `criticalVulnerabilities` JSON array incrementally without creating an all-findings array in the service or Fastify. Requests with `limit` or `cursor` return one bounded array page instead. Reaching either page budget produces a continuation cursor without skipping or duplicating findings. A storage failure after full-response streaming starts aborts the response; clients must reject truncated JSON rather than accepting partial findings.
 
-The `jobs` table is the durable queue. Startup marks stale `Scanning` jobs `Failed` with `service restarted`; unfinished `Queued` jobs remain claimable. Every state transition is appended to `job_events`. SIGTERM and SIGINT stop new work, cleanly fail active subprocess work, preserve queued jobs, close HTTP, and disconnect the database. On Windows, operating-system process termination does not deliver Node signal handlers in the same way as Unix; use the service manager's graceful-stop integration when deploying there.
+The `jobs` table is the durable queue. Startup marks stale `Scanning` jobs `Failed` with `service restarted`; unfinished `Queued` jobs remain claimable. Every state transition is appended to `job_events`. SIGTERM and SIGINT immediately close submission admission and new queue claims, begin Fastify listener shutdown, abort active clone/scanner/report processing and response iteration, and preserve queued jobs. Worker, HTTP, and admitted-submission drains run concurrently before database disconnect. `SHUTDOWN_TIMEOUT_MS` bounds the entire shutdown; at the deadline the service force-closes remaining HTTP connections, starts database disconnect, and calls `process.exit(1)` so stalled streams, SQLite work, response streams, or cleanup cannot hang termination. Set the orchestrator stop grace period (including Docker Compose `stop_grace_period`) greater than this timeout plus a scheduling margin. On Windows, operating-system process termination does not deliver Node signal handlers in the same way as Unix; use the service manager's graceful-stop integration when deploying there.
 
 ## Worker sizing
 

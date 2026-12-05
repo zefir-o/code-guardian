@@ -172,6 +172,41 @@ test("root finding writes cannot join and roll back with an unrelated unit of wo
   });
 });
 
+test("aborts a finding write after the root-client lock wait without writing on release", async () => {
+  await withTemporarySqliteDatabase(silentLogger, async (prisma) => {
+    const jobs = new PrismaJobStore(prisma);
+    const findings = new PrismaFindingStore(prisma, new SqliteFindingPageQuery(prisma));
+    const unitOfWork = new PrismaUnitOfWork(prisma);
+    await jobs.createJob({ id: "finding-owner", repositoryUrl: "https://github.com/one/repo" });
+
+    const transactionStarted = deferred<void>();
+    const releaseTransaction = deferred<void>();
+    const transaction = unitOfWork.run(async ({ jobs: transactionJobs }) => {
+      await transactionJobs.createJob({ id: "transaction-owner", repositoryUrl: "https://github.com/two/repo" });
+      transactionStarted.resolve();
+      await releaseTransaction.promise;
+    });
+    await transactionStarted.promise;
+
+    const controller = new AbortController();
+    let appendCompleted = false;
+    const appended = findings.appendBatch("finding-owner", [createFinding()], controller.signal).then(() => {
+      appendCompleted = true;
+    });
+    const rejected = assert.rejects(appended, { name: "AbortError" });
+    await new Promise<void>((resolveImmediate) => setImmediate(resolveImmediate));
+    assert.equal(appendCompleted, false, "the root write must be waiting for the open transaction");
+
+    controller.abort();
+    releaseTransaction.resolve();
+    await transaction;
+    await rejected;
+
+    assert.equal(appendCompleted, false);
+    assert.equal(await findings.count("finding-owner"), 0);
+  });
+});
+
 test("Prisma CLI and runtime database selectors resolve consistently", async (t) => {
   const directory = await temporaryDirectory(t, "code-guardian-database-url-");
   const databaseFile = resolve(directory, "configured.db").replaceAll("\\", "/");
