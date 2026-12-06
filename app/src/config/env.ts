@@ -16,6 +16,7 @@ export interface AppConfig {
   cloneTimeoutMs: number;
   cloneMaxBytes: number;
   cloneMaxEntries: number;
+  trivyTimeoutMs: number;
   shutdownTimeoutMs: number;
   reportMaxVulnerabilityBytes: number;
   repositoryUrlPatterns: string[];
@@ -116,6 +117,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     100_000_000,
     errors,
   );
+  const trivyTimeoutMs = parseInteger(
+    env.TRIVY_TIMEOUT_MS,
+    "TRIVY_TIMEOUT_MS",
+    900_000,
+    1_000,
+    86_400_000,
+    errors,
+  );
   const shutdownTimeoutMs = parseInteger(
     env.SHUTDOWN_TIMEOUT_MS,
     "SHUTDOWN_TIMEOUT_MS",
@@ -164,6 +173,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     cloneTimeoutMs,
     cloneMaxBytes,
     cloneMaxEntries,
+    trivyTimeoutMs,
     shutdownTimeoutMs,
     reportMaxVulnerabilityBytes,
     repositoryUrlPatterns,

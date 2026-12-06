@@ -13,15 +13,61 @@ for argument in "$@"; do
   fi
 done
 
+cache_backend=memory
+trivy_arguments=("$@")
+if [[ "${TRIVY_USE_FS_CACHE:-false}" == "true" && -n "$report_path" && ${#trivy_arguments[@]} -ge 1 ]]; then
+  last_index=$((${#trivy_arguments[@]} - 1))
+  scan_target="${trivy_arguments[$last_index]}"
+  trivy_arguments=("${trivy_arguments[@]:0:$last_index}" \
+    --cache-backend fs "$scan_target")
+  cache_backend=fs
+fi
+
+skip_git_dir=false
+if [[ "${TRIVY_SKIP_GIT_DIR:-false}" == "true" && -n "$report_path" && ${#trivy_arguments[@]} -ge 1 ]]; then
+  last_index=$((${#trivy_arguments[@]} - 1))
+  scan_target="${trivy_arguments[$last_index]}"
+  trivy_arguments=("${trivy_arguments[@]:0:$last_index}" \
+    --skip-dirs .git "$scan_target")
+  skip_git_dir=true
+fi
+
 started_ns="$(date +%s%N)"
-"$real_trivy" "$@"
-status=$?
+two_stage=false
+sbom_bytes=0
+if [[ "${TRIVY_TWO_STAGE:-false}" == "true" && -n "$report_path" && ${#trivy_arguments[@]} -ge 1 ]]; then
+  two_stage=true
+  scan_target="${trivy_arguments[${#trivy_arguments[@]}-1]}"
+  sbom_path="${report_path%.json}.cdx.json"
+  cache_options=()
+  [[ "$cache_backend" == "fs" ]] && cache_options=(--cache-backend fs)
+  skip_options=()
+  [[ "$skip_git_dir" == "true" ]] && skip_options=(--skip-dirs .git)
+
+  "$real_trivy" fs --parallel 1 --scanners vuln \
+    "${cache_options[@]}" "${skip_options[@]}" \
+    --format cyclonedx --output "$sbom_path" "$scan_target"
+  status=$?
+  if [[ $status -eq 0 && -f "$sbom_path" ]]; then
+    sbom_bytes="$(stat -c %s "$sbom_path")"
+    "$real_trivy" sbom --scanners vuln --list-all-pkgs=false \
+      "${cache_options[@]}" \
+      --format json --output "$report_path" "$sbom_path"
+    status=$?
+  elif [[ $status -eq 0 ]]; then
+    status=1
+  fi
+  rm -f "$sbom_path"
+else
+  "$real_trivy" "${trivy_arguments[@]}"
+  status=$?
+fi
 finished_ns="$(date +%s%N)"
 
 if [[ $status -eq 0 && -n "$report_path" && -n "${LARGE_REPOSITORY_FACTS_PATH:-}" ]]; then
   report_bytes="$(stat -c %s "$report_path")"
-  printf '{"kind":"trivy","reportBytes":%s,"elapsedMs":%s}\n' \
-    "$report_bytes" "$(((finished_ns - started_ns) / 1000000))" >>"$LARGE_REPOSITORY_FACTS_PATH"
+  printf '{"kind":"trivy","reportBytes":%s,"cacheBackend":"%s","skipGitDir":%s,"twoStage":%s,"sbomBytes":%s,"elapsedMs":%s}\n' \
+    "$report_bytes" "$cache_backend" "$skip_git_dir" "$two_stage" "$sbom_bytes" "$(((finished_ns - started_ns) / 1000000))" >>"$LARGE_REPOSITORY_FACTS_PATH"
 fi
 
 exit "$status"

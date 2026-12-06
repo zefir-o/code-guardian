@@ -2,7 +2,7 @@
 
 Detailed information for reviewers and AI tools. Start with the [human-readable overview](solution-architecture.md).
 
-Code Guardian is a single-instance, asynchronous scanning service. Fastify exposes REST and GraphQL, an in-process worker pool clones repositories and runs Trivy, and Prisma/SQLite persists jobs, findings, and state-transition events. Report ingestion and result retrieval are streamed and bounded; the current retention policy is strictly **CRITICAL-only**.
+Code Guardian is a single-instance, asynchronous scanning service. Fastify exposes REST and GraphQL, an in-process worker pool clones repositories and runs Trivy, and Node 24 `node:sqlite`/SQLite persists jobs, findings, and state-transition events. Report ingestion and result retrieval are streamed and bounded; the current retention policy is strictly **CRITICAL-only**.
 
 See also the visual [C4 Architecture](c4-architecture.md). This document describes the current checkout. **Implemented / Accepted** entries describe existing behavior; **Proposed / Future** entries are recommendations, not available features. For setup commands, see [Getting Started](getting-started.md).
 
@@ -26,7 +26,7 @@ Although the assignment describes a small application, its streaming and memory 
 
 **Context:** Clone and scan latency must not block submission, but unbounded background work would defeat the memory goal.
 
-**Decision:** `POST /api/scan` persists a `Queued` job and returns HTTP 202. `app/src/worker/worker-pool.ts` claims jobs through `ScanLifecycle`; `SCAN_WORKERS` limits active pipelines (default 2, Compose 1). `jobs` is the durable queue, and each state change is committed with its `job_events` audit record by `PrismaUnitOfWork`.
+**Decision:** `POST /api/scan` persists a `Queued` job and returns HTTP 202. `app/src/worker/worker-pool.ts` claims jobs through `ScanLifecycle`; `SCAN_WORKERS` limits active pipelines (default 2, Compose 1). `jobs` is the durable queue, and each state change is committed with its `job_events` audit record by `SqliteUnitOfWork`.
 
 **Tradeoffs:** This is simple and survives process restarts without another broker. It is not a distributed worker system. Startup recovery assumes one active instance; horizontal scaling needs a different claiming and deployment design.
 
@@ -34,7 +34,7 @@ Although the assignment describes a small application, its streaming and memory 
 
 **Context:** The original contract asks for critical vulnerabilities and a bounded result set.
 
-**Decision:** `app/src/domain/critical-vulnerability.ts` accepts only records with `Severity === "CRITICAL"` and validates the exposed fields. `ReportProcessingService` discards other severities and skips malformed CRITICAL records. The domain type and Prisma-to-domain conversion also force `Severity: "CRITICAL"` (`app/src/domain/scan.ts`, `app/src/infrastructure/persistence/prisma-finding-store.ts`).
+**Decision:** `app/src/domain/critical-vulnerability.ts` accepts only records with `Severity === "CRITICAL"` and validates the exposed fields. `ReportProcessingService` discards other severities and skips malformed CRITICAL records. The domain type and SQLite-row-to-domain conversion also force `Severity: "CRITICAL"` (`app/src/domain/scan.ts`, `app/src/infrastructure/persistence/sqlite-finding-store.ts`).
 
 **Consequences:** Stored volume is reduced and the API can expose `criticalVulnerabilities`. This is deliberate assignment compliance, **not a recommended general-purpose scanner design**: the filter is hard-coded and not configurable. There is currently **no all-severity retention and no `severity` query parameter**. Retaining all validated findings and filtering at query time would be more flexible. See ADR-F01.
 
@@ -54,13 +54,13 @@ Although the assignment describes a small application, its streaming and memory 
 
 **Tradeoffs:** The unparameterized REST response remains compatible without retaining the complete array in the service, but its **response size is not capped**. Explicit REST pages and GraphQL responses are bounded. A storage failure during a full REST stream can truncate the response, so clients must reject invalid/incomplete JSON.
 
-### ADR-006: Contain Prisma 7 debug-history retention with a fragile adapter workaround — Implemented / Accepted
+### ADR-006: Prisma 7 debug-history workaround — Superseded / Removed
 
-**Context:** Prisma 7 internal debug ring buffers retained bulk-insert arguments and broke bounded-memory behavior even with debug output disabled.
+**Context:** Prisma 7 internal debug ring buffers retained bulk-insert arguments and broke bounded-memory behavior even with debug output disabled. The previous adapter cleared and overwrote that private history after every `createMany` chunk, depending on Prisma internals.
 
-**Decision:** After every `createMany` chunk in `app/src/infrastructure/persistence/prisma-finding-store.ts`, `release-prisma-debug-history.ts` calls `@prisma/debug` `clearLogs()` and emits **101 tiny writes** through the Prisma client's privately bundled `Debug` instance to overwrite its 100-entry history.
+**Current decision:** The production runtime no longer imports Prisma Client or Better SQLite 3. `node:sqlite` finding insertion uses bounded, atomic multi-row SQL statements, so `release-prisma-debug-history.ts` and its private-debug dependency are removed rather than carried forward. Prisma CLI 7.10.1 remains only for deploying committed migrations.
 
-**Rationale and consequences:** This is localized to the persistence adapter, but it deliberately depends on Prisma internals and can break on an upgrade. The current package pins Prisma **7.10.1** (`app/package.json`). Keep the routine memory regression, 525 MiB self-test, and WSL whole-container checks as required acceptance when changing Prisma or persistence. A supported upstream mechanism should replace this workaround when available.
+**Consequences:** The fragile workaround is no longer executed or supported. This ADR records why the old adapter changed; routine memory, migration-built component, 525 MiB self-test, and WSL whole-container checks remain mandatory when persistence changes.
 
 ### ADR-007: Offer local and server Trivy adapters without hiding their runtime boundary — Implemented / Accepted
 
@@ -71,6 +71,8 @@ Although the assignment describes a small application, its streaming and memory 
 **Current runtime boundary:** In local mode, **Git and the Trivy client run inside the API app container/cgroup**. In server mode, vulnerability matching moves to the external Trivy server, but **Git, the Trivy client, clone, JSON report, and report processing remain local to the app**. Server mode is therefore not scanner-process isolation. See ADR-F02.
 
 **Memory control limitation:** Local Trivy's allocator, vulnerability-database mappings, analysis caches, and file accesses belong to an external Go process and are not controllable by the application's streaming parser. The production flags and Compose Go settings reduce concurrency/output and request earlier garbage collection, but `GOMEMLIMIT` is soft and none is a hard per-process guarantee. The final VS Code run sampled Trivy `VmHWM` at **135,823,360 bytes**, while Node and page cache shared the same 199,999,488-byte effective cgroup ceiling. A hard cgroup can contain that usage by reclaim or termination; it cannot force Trivy to complete every repository within it. This is why large-repository acceptance remains failed even though the streaming parser is bounded.
+
+**Cache experiment:** Trivy documents an in-memory filesystem-scan cache and `fs`/Redis alternatives. Filesystem-cache attempts were inconsistent: one extended-timeout run finished the Linux pipeline with zero CRITICAL and no OOM, but its 201,359,360-byte peak failed the effective limit, while later attempts OOM-killed. Other runs were extremely slow and exposed the now-fixed process-group timeout bug. The backend was not adopted. Redis would be external infrastructure rather than an in-pod bound, and changing `--cache-dir` incorrectly hid the preloaded DB. No path-skipping or cache option is claimed to bound Trivy analysis memory.
 
 ### ADR-008: Keep REST and add GraphQL alongside it — Implemented / Accepted
 
@@ -100,7 +102,7 @@ Although the assignment describes a small application, its streaming and memory 
 
 **Context:** Clones and reports can contain sensitive source and large artifacts; failures must not leave indefinite scans or routine workspace debris.
 
-**Decision:** Each job uses `os.tmpdir()/code-guardian/<scanId>/`. The pipeline checks free space, performs a shallow non-interactive clone with timeout and observed-byte monitoring, runs Trivy with a 15-minute timeout, processes the report, and removes the workspace in `finally`. Startup sweeps orphaned entries before recovery/workers. Active work is aborted on graceful shutdown; queued jobs remain queued, and stale `Scanning` jobs become `Failed` with `SERVICE_RESTARTED` on restart.
+**Decision:** Each job uses `os.tmpdir()/code-guardian/<scanId>/`. The pipeline checks free space, performs a shallow non-interactive clone with timeout and final byte/entry validation, runs Trivy with a configurable 15-minute-default timeout, processes the report, and removes the workspace in `finally`. Startup sweeps orphaned entries before recovery/workers. Active work is aborted on graceful shutdown; queued jobs remain queued, and stale `Scanning` jobs become `Failed` with `SERVICE_RESTARTED` on restart. POSIX children are detached and terminated by their new process-group ID (`-pid`), without the removed nonexistent `process.getpgid` lookup; unit tests and a real shell-plus-child smoke test cover timeout cleanup.
 
 **Tradeoffs:** Clone byte/entry limits use one fresh final logical-file-size walk after Git and before Trivy; there is no recursive polling during Git. This avoids Node/Git filesystem-memory overlap, but oversized data may be fully written before rejection, and the cap is not an instantaneous allocated-block quota. A hard ceiling requires an external workspace quota/device. The startup sweep is safe only under the documented single-instance/shared-workspace assumption.
 
@@ -112,13 +114,13 @@ Although the assignment describes a small application, its streaming and memory 
 
 **Consequences:** Node old-space limits and parser tests do not measure total container usage. Historical real large scans have failed strict whole-container peak checks even when scans reached `Finished`; no universal 200,000,000-byte compliance is claimed. Production workloads need representative measurement and appropriately sized isolation.
 
-### ADR-013: Keep Prisma behind the persistence boundary; evaluate `node:sqlite` by measurement — Implemented / Accepted
+### ADR-013: Replace the Prisma runtime with Node 24 `node:sqlite` — Implemented / Accepted
 
-**Context:** Persistence must remain replaceable, but the persistence library also contributes native/runtime memory and operational complexity. Prisma 7.10.1 currently uses the Better SQLite 3 adapter and requires the debug-history workaround in ADR-006.
+**Context:** Persistence must remain replaceable, but Prisma 7.10.1's generated client and Better SQLite 3 adapter added runtime/native overhead and required the fragile debug-history workaround in ADR-006. Replaceability was already supplied by application-owned ports and `FindingPageQuery`, not by Prisma.
 
-**Decision:** Retain Prisma for its typed models, committed migrations, transaction orchestration, and test tooling. The actual replacement boundary is the set of application-owned ports plus `FindingPageQuery`; Prisma does not make PostgreSQL a configuration-only switch. Provider/schema/migrations, dialect SQL, transaction behavior, claiming concurrency, and deployment all require explicit work.
+**Decision:** Use Node 24 `node:sqlite` behind the existing `JobStore`, `FindingStore`, `AuditTrail`, and `ScanUnitOfWork` ports. `SqliteDatabase` serializes root operations, supports abort-aware queued finding writes, and runs explicit `BEGIN IMMEDIATE`/`COMMIT`/`ROLLBACK` transaction scopes. Root writes cannot join unrelated open transactions. SQL mapping, integer unixepoch-ms timestamps, `updatedAt`, atomic multi-row finding batches, and keyset/byte-bounded pages are owned explicitly by infrastructure. Prisma CLI remains for committed migration deployment; generated Prisma Client/runtime packages are removed. The supported local Node/types baseline deliberately moves from 20.19 to Node 24.
 
-**Consequences and alternative:** The current adapter brings a production Prisma CLI, generated client, native dependencies, and ADR-006's fragile internal workaround. `node:sqlite` could remove those costs and may reduce RSS, but no saving is claimed without comparative cgroup measurements. Adoption requires directly owning migrations/SQL/transactions, raising the current Node 20.19 support floor and Node 20 types to the selected runtime with the desired `node:sqlite` API, and rerunning persistence, recovery, concurrency, HTTP-load, 525 MiB, and whole-pipeline acceptance. The container already runs Node 24.14.1; no switch has been made.
+**Consequences:** `node:sqlite` remains experimental and its synchronous calls block the event loop during individual bounded SQL operations; keep batches small and rerun performance/acceptance checks on upgrades. All 211 routine tests pass, including migration compatibility, rollback isolation, recovery, and aborted lock-wait writes. The final memory child measured 17.27 MiB sampled heap and 93.44 MB max RSS versus roughly 28 MiB and 130–140 MB with Prisma, but this is process-local evidence. Whole-pipeline WSL acceptance is not implied and currently remains unmet, and PostgreSQL/multi-replica support remains a separate provider/dialect/concurrency project.
 
 ### ADR-F01: Retain all severities and add severity filtering — Proposed / Future
 
@@ -166,7 +168,7 @@ Although the assignment describes a small application, its streaming and memory 
 
 **Experiment:** An isolated Debian/Git 2.47.3 helper cloned and fully checked out Linux at depth 1 with restrictive core pack/mmap/delta/big-file settings. The 100,000,000-byte run completed without OOM but peaked at 107,307,008 bytes against a 99,999,744-byte effective limit. A more aggressive 1-byte/1 MiB cache profile also completed but was worse at 108,417,024 bytes. The better profile at 200,000,000 bytes completed without OOM but peaked at 213,307,392 bytes against 199,999,488 bytes. All three runs resolved shallow revision `b95a6d4916b4ac6812a0d7b848b04d3bff185d83` and produced approximately 1.99 GB and 97,320 files. Details live in `verification/experiments/git-clone/README.md`.
 
-**Decision and consequences:** The restrictive profile is enabled as a measured candidate, not as accepted large-repository compliance. Its initial full Linux run OOM-killed during clone. Removing recursive polling while retaining one final enforcing walk then allowed a complete **2,019,042,055-byte** shallow clone and checkout at revision `0fbf78feb38a18c9eb49f67ad3d3095d11c46295`; Trivy subsequently started and the container OOM-killed during that phase, with a 201,859,072-byte peak. A Go32/GOGC10/GOMAXPROCS1 override also OOM-killed during Trivy and was not adopted. Two real NodeGoat scans with final-only walking finished with 12 CRITICAL findings each, but their peak reached the limit with zero headroom. The clone-phase improvement is real; the remaining local-Trivy/Node/page-cache boundary is unresolved.
+**Decision and consequences:** The restrictive profile is enabled as a measured candidate, not as accepted large-repository compliance. Its initial full Linux run OOM-killed during clone. Removing recursive polling while retaining one final enforcing walk then allowed a complete **2,019,042,055-byte** shallow clone and checkout at revision `0fbf78feb38a18c9eb49f67ad3d3095d11c46295`; Trivy subsequently started and the container OOM-killed during that phase, with a 201,859,072-byte peak. A Go32/GOGC10/GOMAXPROCS1 override also OOM-killed during Trivy and was not adopted. Two real NodeGoat scans with final-only walking finished with 12 CRITICAL findings each, but their peak reached the limit with zero headroom. The clone-phase improvement is real; the remaining local-Trivy/Node/page-cache boundary is unresolved. With `node:sqlite` and Trivy's filesystem cache, a full Linux run reached `Finished` without OOM, but its best 200,597,504-byte peak still failed by 598,016 bytes. Default-cache OOM, Node/Go reductions, two-stage SBOM, parent `memory.high`, and `.git` skipping did not yield a strict pass. Continuous `vmtouch` eviction became unhealthy from thrashing and was stopped. Strict 200 MB Linux acceptance remains unmet.
 
 ## Architecture overview and dependency direction
 
@@ -182,7 +184,7 @@ Services + ports (app/src/service/, app/src/service/ports/)
           |                         ^
           v                         | implements
 Domain policy                 Infrastructure adapters
-(app/src/domain/)             Prisma/SQLite, Git, Trivy, filesystem,
+(app/src/domain/)             Node 24 `node:sqlite`/SQLite, Git, Trivy, filesystem,
                               stream-json, subprocess, Pino
           ^
           |
@@ -229,7 +231,7 @@ Errors are classified by stage into stable codes such as `CLONE_TIMEOUT`, `CLONE
 
 ## Persistence and API model
 
-Prisma 7.10.1 uses the Better SQLite 3 adapter and `app/prisma/schema.prisma`; the default local database is `app/data/code-guardian.db`.
+Node 24 `node:sqlite` provides the production database runtime. Prisma CLI 7.10.1 applies `app/prisma/schema.prisma`'s committed migrations, but Prisma Client/Better SQLite 3 are not imported by the application. The default local database is `app/data/code-guardian.db`.
 
 | Table | Role |
 | --- | --- |
@@ -237,7 +239,7 @@ Prisma 7.10.1 uses the Better SQLite 3 adapter and `app/prisma/schema.prisma`; t
 | `vulnerabilities` | Findings linked to a job with cascade deletion; the domain currently exposes only CRITICAL rows. |
 | `job_events` | Durable state-transition audit history linked to a job. |
 
-`ScanUnitOfWork` makes job state and audit writes atomic. Finding insertion is separate batch persistence through `FindingStore`. Stable keyset pages use `(jobId, id)` ordering, a bounded one-row-lookahead SQLite query in `sqlite-finding-page-query.ts`, and cumulative byte accounting in `PrismaFindingStore`. These choices are why replacing the storage port is architecturally contained but PostgreSQL still requires real provider/schema/migration/dialect and concurrency work.
+`ScanUnitOfWork` makes job state and audit writes atomic. `SqliteDatabase` serializes root operations so they cannot join unrelated transactions, and aborted queued finding writes do not execute after release. Finding insertion uses atomic multi-row statements bounded to 500 findings/1 MiB through `FindingStore`. Stable keyset pages use `(jobId, id)` ordering, a bounded one-row-lookahead SQLite query in `sqlite-finding-page-query.ts`, and cumulative byte accounting in `SqliteFindingStore`. Integer unixepoch-ms timestamps remain compatible with existing Prisma-created rows. These choices keep storage replacement architecturally contained, but PostgreSQL still requires real provider/schema/migration/dialect and concurrency work.
 
 ## Memory and streaming boundaries
 
@@ -256,7 +258,7 @@ These controls bound specific application data structures, not total RSS, databa
 
 ## Deployment and runtime boundaries
 
-- **Local process:** Node.js `>=20.19 <25`, npm, Git, and reviewed Trivy 0.77.x are host prerequisites. The app listens on `0.0.0.0:3000` by default.
+- **Local process:** Node.js `>=24 <25`, npm, Git, and reviewed Trivy 0.77.x are host prerequisites. The app listens on `0.0.0.0:3000` by default.
 - **Compose app:** Startup applies committed migrations. `/app/data` holds SQLite state; `/workspace` is `TMPDIR` and holds scan workspaces. Keep both mounts for durable local operation.
 - **Optional Trivy server profile:** Runs outside the app memory limit and has its own cache; the local client/clone/report boundary remains as described in ADR-007.
 - **Optional frontend:** A separate Compose project joins the app network and proxies `/api`; it does not manage the app lifecycle.
@@ -264,7 +266,7 @@ These controls bound specific application data structures, not total RSS, databa
 
 ## Verification strategy
 
-1. **Routine application suite:** `cd verification && npm test` includes strict source/test type-checking, unit/component tests, and the memory regression. The regression streams 10,001 mixed-severity findings through production report processing and the real Prisma/SQLite store in a `--max-old-space-size=64 --max-semi-space-size=1` child, requires 2,501 stored CRITICAL findings, and enforces batch, sampled-heap (48 MiB), and maximum-RSS (192 MiB) budgets.
+1. **Routine application suite:** `cd verification && npm test` includes strict source/test type-checking, unit/component tests, and the memory regression. The regression streams 10,001 mixed-severity findings through production report processing and the real Node 24 `node:sqlite`/SQLite store in a `--max-old-space-size=64 --max-semi-space-size=1` child, requires 2,501 stored CRITICAL findings, and enforces batch, sampled-heap (48 MiB), and maximum-RSS (192 MiB) budgets.
 2. **525 MiB fixture self-test:** Uses the production report reader/service and an isolated temporary SQLite database; compares stored/parsed counts without loading all findings. The documented command uses `--max-old-space-size=150 --max-semi-space-size=1`, retaining the assignment's old-space limit with the constrained runtime's semi-space setting. See [Getting Started](getting-started.md#run-the-checks).
 3. **Whole-container acceptance:** From WSL, `bash verification/scripts/memory/verify-wsl.sh all` exercises cgroup limits/accounting, negative control, HTTP load, fixture, local/server scans, and failure paths. `large-scan` is intentionally separate. A final Node RSS value or the process-only self-test is not whole-container evidence.
 4. **Frontend:** `cd front && npm test && npm run build` verifies the minimal client and production build.

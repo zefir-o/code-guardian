@@ -3,10 +3,10 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { PrismaClient } from "../../app/dist/generated/prisma/client.js";
 import type { Logger } from "../../app/dist/service/ports/logger.js";
+import type { SqliteDatabase } from "../../app/dist/infrastructure/persistence/sqlite-store-client.js";
 import { runCommand } from "../../app/dist/infrastructure/process/run-command.js";
-import { createPrismaClient } from "../../app/dist/infrastructure/persistence/create-prisma-client.js";
+import { createSqliteDatabase } from "../../app/dist/infrastructure/persistence/create-sqlite-database.js";
 
 const require = createRequire(new URL("../../app/package.json", import.meta.url));
 const prismaConfig = fileURLToPath(new URL("../../app/prisma.config.ts", import.meta.url));
@@ -32,18 +32,18 @@ async function applyMigrations(databaseUrl: string, logger: Logger): Promise<voi
 
 export async function withTemporarySqliteDatabase<T>(
   logger: Logger,
-  work: (prisma: PrismaClient) => Promise<T>,
+  work: (database: SqliteDatabase) => Promise<T>,
 ): Promise<T> {
   const directory = await mkdtemp(join(tmpdir(), SELF_TEST_DATABASE_PREFIX));
-  let prisma: PrismaClient | undefined;
+  let database: SqliteDatabase | undefined;
   try {
     const databaseUrl = `file:${join(directory, "self-test.db").replaceAll("\\", "/")}`;
     await applyMigrations(databaseUrl, logger);
-    prisma = createPrismaClient(databaseUrl);
-    return await work(prisma);
+    database = createSqliteDatabase(databaseUrl);
+    return await work(database);
   } finally {
     try {
-      if (prisma) await prisma.$disconnect();
+      if (database) await database.close();
     } finally {
       await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }

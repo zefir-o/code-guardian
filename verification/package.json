@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=20.19.0 <25"
+    "node": ">=24.0.0 <25"
   },
   "scripts": {
     "build:app": "npm --prefix ../app run build",
@@ -15,7 +15,7 @@
     "test:coverage": "npm run test:typecheck && tsx --test --experimental-test-coverage --test-concurrency=1 test/index.ts"
   },
   "devDependencies": {
-    "@types/node": "20.19.43",
+    "@types/node": "^24.19.4",
     "tsx": "4.23.15",
     "typescript": "5.9.3"
   }

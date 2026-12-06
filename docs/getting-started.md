@@ -25,7 +25,7 @@ Open <http://localhost:5173>.
 
 ## Option B: Run locally
 
-Prerequisites: Node.js 20.19–24, npm, Git, and a reviewed Trivy 0.77.x release on `PATH`.
+Prerequisites: Node.js 24.x, npm, Git, and a reviewed Trivy 0.77.x release on `PATH`.
 
 From the repository root:
 

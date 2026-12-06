@@ -1,7 +1,7 @@
-import { PrismaBetterSqlite3 } from "@prisma/adapter-better-sqlite3";
 import { isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { PrismaClient } from "../../generated/prisma/client.js";
+import { DatabaseSync } from "node:sqlite";
+import { SqliteDatabase } from "./sqlite-store-client.js";
 
 const applicationRoot = fileURLToPath(new URL("../../../", import.meta.url));
 
@@ -21,11 +21,9 @@ export function resolveApplicationDatabaseUrl(value?: string): string {
   return `file:${absolutePath.replaceAll("\\", "/")}`;
 }
 
-export function createPrismaClient(databaseUrl?: string): PrismaClient {
-  return new PrismaClient({
-    adapter: new PrismaBetterSqlite3(
-      { url: resolveApplicationDatabaseUrl(databaseUrl) },
-      { timestampFormat: "unixepoch-ms" },
-    ),
-  });
+export function createSqliteDatabase(databaseUrl?: string): SqliteDatabase {
+  const resolved = resolveApplicationDatabaseUrl(databaseUrl);
+  return new SqliteDatabase(new DatabaseSync(resolved.slice("file:".length), {
+    enableForeignKeyConstraints: true,
+  }));
 }

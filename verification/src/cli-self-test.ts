@@ -2,9 +2,9 @@ import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { loadConfig } from "../../app/dist/config/env.js";
 import { createPinoLogger, PinoLogger } from "../../app/dist/infrastructure/logging/pino-logger.js";
-import { PrismaFindingStore } from "../../app/dist/infrastructure/persistence/prisma-finding-store.js";
-import { PrismaJobStore } from "../../app/dist/infrastructure/persistence/prisma-job-store.js";
-import { PrismaUnitOfWork } from "../../app/dist/infrastructure/persistence/prisma-unit-of-work.js";
+import { SqliteFindingStore } from "../../app/dist/infrastructure/persistence/sqlite-finding-store.js";
+import { SqliteJobStore } from "../../app/dist/infrastructure/persistence/sqlite-job-store.js";
+import { SqliteUnitOfWork } from "../../app/dist/infrastructure/persistence/sqlite-unit-of-work.js";
 import { SqliteFindingPageQuery } from "../../app/dist/infrastructure/persistence/sqlite-finding-page-query.js";
 import { StreamJsonReportReader } from "../../app/dist/infrastructure/report/stream-json-report-reader.js";
 import { OperationGate } from "../../app/dist/service/operation-gate.js";
@@ -20,10 +20,10 @@ async function main(): Promise<void> {
   if (!report) throw new Error("self-test requires a Trivy JSON report path");
   const config = loadConfig();
   const logger = new PinoLogger(createPinoLogger(config.logLevel));
-  await withTemporarySqliteDatabase(logger, async (prisma) => {
-    const jobs = new PrismaJobStore(prisma);
-    const findings = new PrismaFindingStore(prisma, new SqliteFindingPageQuery(prisma));
-    const unitOfWork = new PrismaUnitOfWork(prisma);
+  await withTemporarySqliteDatabase(logger, async (database) => {
+    const jobs = new SqliteJobStore(database);
+    const findings = new SqliteFindingStore(database, new SqliteFindingPageQuery(database));
+    const unitOfWork = new SqliteUnitOfWork(database);
     const lifecycle = new ScanLifecycle(unitOfWork);
     const submissions = new ScanSubmissionBatcher(
       unitOfWork,

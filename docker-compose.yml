@@ -5,7 +5,7 @@ services:
     build:
       context: ./app
       dockerfile: Dockerfile
-    image: code-guardian:node24.14.1-trivy0.77.0
+    image: ${IMAGE_REF:-code-guardian:node24.14.1-trivy0.77.0}
     environment:
       SCAN_WORKERS: "1"
       API_CONCURRENCY: ${API_CONCURRENCY:-16}
@@ -20,6 +20,7 @@ services:
       REPORT_MAX_VULNERABILITY_BYTES: ${REPORT_MAX_VULNERABILITY_BYTES:-1048576}
       REPOSITORY_URL_PATTERNS: ${REPOSITORY_URL_PATTERNS:-https://github.com/*/*}
       TRIVY_MODE: ${TRIVY_MODE:-local}
+      TRIVY_TIMEOUT_MS: ${TRIVY_TIMEOUT_MS:-900000}
       TRIVY_SERVERS: ${TRIVY_SERVERS:-}
       TRIVY_TOKEN: ${TRIVY_TOKEN:-}
       TRIVY_SKIP_DB_UPDATE: "true"

@@ -64,7 +64,7 @@ brief required versus what we decided.
   depends on service use cases and ports, never Trivy or persistence adapters.
 - `app/src/controller/` contains the Fastify web implementation and maps typed
   application errors to HTTP responses.
-- `app/src/infrastructure/` contains Prisma/SQLite, Trivy, Git, Node
+- `app/src/infrastructure/` contains Node `node:sqlite`/SQLite, Trivy, Git, Node
   filesystem/subprocess, `stream-json`, and Pino implementations.
 - `app/src/index.ts` is the only composition root that selects concrete adapters.
 - GraphQL resolvers and REST controllers call the same service layer; nothing
@@ -115,37 +115,36 @@ them; they are no longer accepted implementation behavior.
 
 ## Persistence
 
-- **SQLite via Prisma 7.10.1 and the Better SQLite 3 adapter**, DB file at
-  `app/data/code-guardian.db` relative to the repository root, with committed
-  migrations. Prisma was selected for typed models, mature migration tooling,
-  transaction orchestration, and test support—not as the source of architectural
-  replaceability. `JobStore`, `FindingStore`, and `AuditTrail` are separate
-  application-owned APIs with Prisma adapters. `ScanUnitOfWork` supplies
-  transaction-bound job and audit stores so every state change and its event
-  commit or roll back together. PostgreSQL can replace SQLite later (required
-  for multi-replica scaling; SQLite cannot do `SKIP LOCKED`-style claiming).
+- **SQLite through Node 24 `node:sqlite`**, DB file at
+  `app/data/code-guardian.db` relative to the repository root. Prisma CLI 7.10.1
+  remains only for deploying the committed migrations; Prisma Client, the Better
+  SQLite 3 adapter, generated runtime client, and debug-history workaround are
+  removed. `JobStore`, `FindingStore`, and `AuditTrail` remain application-owned
+  ports. `SqliteUnitOfWork` supplies transaction-bound job/audit stores so each
+  state change and event commit or roll back together. A serialized root-operation
+  queue prevents root writes from joining unrelated open transactions and skips
+  aborted finding writes after lock waits. Synchronous SQLite calls are contained
+  in the infrastructure adapter. PostgreSQL remains real future provider/schema/
+  migration/dialect/concurrency work for multi-replica scaling, not a config switch.
 - **`jobs` table is the queue.** `API_MAX_QUEUED_JOBS` caps durable queued
   work (default 100,000); the check and job/audit creation share one serialized
   transaction, and claiming a job frees capacity. Restart recovery: jobs left
   in `Scanning` at startup are marked `Failed` ("service restarted"); `Queued`
   jobs resume automatically. Metadata queries never join or map findings.
-- **Persistence portability:** `PrismaFindingStore` delegates finding-page reads
+- **Persistence portability:** `SqliteFindingStore` delegates finding-page reads
   to `FindingPageQuery`, with `SqliteFindingPageQuery` owning the dialect-specific
-  SQL. The service ports and this strategy—not Prisma—are the replacement
-  boundary. A future PostgreSQL implementation can replace that strategy without
-  changing paging policy, but a real migration still requires provider, schema,
-  configuration, dialect, transaction, and concurrency work; this is not a
-  drop-in whole-database switch.
-- **`node:sqlite` is an unadopted alternative, not a claimed saving.** Replacing
-  Prisma/Better SQLite 3 could remove the production Prisma CLI, generated client,
-  native adapter, and ADR-006 debug-history workaround, and may reduce RSS.
-  It would also require owning migrations, SQL mapping, transactions, lifecycle,
-  and dialect behavior directly. The current Node `>=20.19 <25` contract and
-  Node 20 types do not provide the desired `node:sqlite` API; the Docker runtime
-  is already Node 24, so adoption requires deliberately raising the supported
-  local Node baseline and types. Compare real service/clone/Trivy cgroup peaks
-  and run every persistence, restart, concurrency, 525 MiB, HTTP-load, and
-  large-repository acceptance before making the switch.
+  SQL. The service ports and this strategy—not a vendor library—are the replacement
+  boundary. Integer unixepoch-ms timestamps remain compatible with existing
+  Prisma-created rows, and `updatedAt` is maintained explicitly.
+- **Why the Prisma runtime was replaced:** Prisma originally provided typed models,
+  migrations, transactions, and test tooling, but the ports—not Prisma—provided
+  replaceability. Removing its client/native adapter also removes ADR-006's
+  version-fragile debug-history workaround. Node support and types deliberately
+  move from 20.19 to Node 24. `node:sqlite` remains experimental and upgrades must
+  rerun all persistence and memory checks. The final routine child measured
+  17.27 MiB sampled heap/93.44 MB max RSS versus roughly 28 MiB/130–140 MB before;
+  this is process-local evidence, not whole-pipeline acceptance. WSL clone/Trivy
+  acceptance remains required before claiming the 200 MB improvement.
 - **`vulnerabilities` table** — CRITICAL findings, streamed from the report
   reader and written in batches capped at 500 items and 1 MiB. Reads use stable
   ascending numeric-ID cursors, at most 500 rows and 1 MiB per page, plus a
@@ -173,8 +172,9 @@ them; they are no longer accepted implementation behavior.
   substitute a single-platform child digest for the shared Node index.
 - The app has independent Trivy-download, build, production-dependency, and
   runtime stages. Prisma CLI is a production dependency because migrations run
-  before every application start. The runtime keeps generated Prisma Client,
-  migrations, and compiled service code, but excludes the app source tree,
+  before every application start. The runtime keeps migrations and compiled
+  service code, with no Prisma Client or generated runtime client, and excludes
+  the app source tree,
   general build dependencies, the fixture generator, and memory scripts. Those
   verification assets remain in `verification/`, outside the production image.
 - The frontend builds static assets with Node and serves them from
@@ -293,8 +293,16 @@ them; they are no longer accepted implementation behavior.
   large scan. The final VS Code attempt sampled Trivy `VmHWM` at 135,823,360
   bytes before the combined container peak failed. Server mode moves matching
   off-box but leaves the local client, Git, report, and page cache in the pod.
+- **Filesystem scan-cache experiment was not adopted.** Trivy documents `memory`
+  as the filesystem-scan default and offers `fs`/Redis backends. Changing only
+  `--cache-backend fs` while retaining the preloaded DB avoided an early OOM but
+  exceeded the 15-minute scanner deadline and produced no successful scan; its
+  latency and cache retention are unacceptable as an unbounded default. Moving
+  `--cache-dir` also hid the preloaded DB and correctly failed first-run checks.
+  Path skipping was not adopted because skipping source can change vulnerability
+  results, and no evidence showed `.git` was the memory driver.
 - **Trivy process memory remains a high operational risk.** Streaming only
-  bounds report parsing; local Trivy, Git, Node, Prisma/SQLite, and page cache
+  bounds report parsing; local Trivy, Git, Node, node:sqlite/SQLite, and page cache
   share the pod cgroup. Post-change real API scans of local NodeGoat, local VS
   Code, and server-mode NodeGoat reached `Finished` but exceeded the strict
   199,999,488-byte effective peak limit by 24,576, 937,984, and 110,592 bytes
@@ -334,7 +342,14 @@ them; they are no longer accepted implementation behavior.
   A Go32/GOGC10/GOMAXPROCS1 override also OOM-killed and was not adopted. Two real
   NodeGoat scans retained correct results with final-only walking but reached
   the limit with zero headroom. Local Trivy/Node/page-cache overlap remains
-  unresolved; the clone phase no longer fails in this run.
+  unresolved; the clone phase no longer fails in this run. With `node:sqlite`
+  and Trivy's filesystem cache, the full Linux pipeline later reached `Finished`
+  with no OOM, but its best 200,597,504-byte peak still failed the effective
+  limit by 598,016 bytes. Default Trivy memory cache OOM-killed; Node 40/44,
+  Go16/32, `.git` skipping, two-stage SBOM, and parent `memory.high` variants did
+  not produce a strict pass. A `vmtouch` eviction run became unhealthy through
+  I/O/CPU thrashing and was stopped. No strict 200 MB Linux configuration is
+  accepted.
 
 ## Pipeline, memory, cleanup
 
@@ -378,8 +393,17 @@ them; they are no longer accepted implementation behavior.
   budget excess is `CLONE_FAILED`. This final logical-byte/entry check does not
   prevent temporary disk exhaustion: oversized data may be fully written before
   rejection, so a hard ceiling requires an external filesystem quota/device.
-- Trivy execution timeout: 15 minutes. Disk-space pre-flight check before
-  cloning.
+- Trivy execution timeout defaults to 15 minutes and is configurable through
+  `TRIVY_TIMEOUT_MS` up to 24 hours for local and server adapters. Long-running
+  acceptance experiments may use 10 hours (36,000,000 ms); extending time never
+  relaxes correctness, cleanup, OOM, or the 200,000,000-byte memory verdict.
+  Disk-space pre-flight check before cloning.
+- **POSIX process-tree cleanup uses the detached-child guarantee.** Children are
+  spawned detached, so the child PID is the new process-group ID and `-pid`
+  signals that group. The previous nonexistent `process.getpgid` lookup was
+  removed; it forced direct-child-only fallback and could leave wrapper children
+  alive. Fake-clock unit tests and a real Linux shell-plus-child smoke test verify
+  SIGTERM/SIGKILL timeout cleanup without live residual processes.
 - **Bounded streaming clone is a research direction, not implemented behavior.**
   Standard Git remains the production `RepositoryCloner`. Before writing a custom
   cloner, measure shallow support and whole-pipeline memory in maintained
@@ -490,5 +514,5 @@ them; they are no longer accepted implementation behavior.
 
 ## Micro-defaults
 
-Node 20 LTS · TypeScript 5.x `strict` · ESM modules · npm with committed
+Node 24 LTS · TypeScript 5.x `strict` · ESM modules · npm with committed
 lockfile.

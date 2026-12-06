@@ -43,7 +43,6 @@ export type CommandSpawner = (
 export interface CommandProcessControl {
   readonly platform: NodeJS.Platform;
   kill(pid: number, signal: NodeJS.Signals): void;
-  getProcessGroupId(pid: number): number;
   spawn: CommandSpawner;
 }
 
@@ -54,10 +53,6 @@ const spawnProcess: CommandSpawner = (command, args, options) => spawn(command, 
 const nodeProcessControl: CommandProcessControl = {
   platform: process.platform,
   kill: (pid, signal) => process.kill(pid, signal),
-  getProcessGroupId: (pid) => {
-    const posixProcess = process as unknown as { getpgid(processId: number): number };
-    return posixProcess.getpgid(pid);
-  },
   spawn: spawnProcess,
 };
 
@@ -139,8 +134,7 @@ export async function runCommand(
       if (!usableProcessId(child.pid)) return signalDirect(signal);
       const pid = child.pid;
       try {
-        // A detached child is its own process-group leader. Never signal our own group.
-        if (processes.getProcessGroupId(0) === pid) return signalDirect(signal);
+        // A detached child is its own process-group leader; -pid targets that new group only.
         processes.kill(-pid, signal);
         return true;
       } catch (error) {

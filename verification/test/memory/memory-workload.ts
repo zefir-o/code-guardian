@@ -1,5 +1,5 @@
-import { PrismaFindingStore } from "../../../app/dist/infrastructure/persistence/prisma-finding-store.js";
-import { PrismaJobStore } from "../../../app/dist/infrastructure/persistence/prisma-job-store.js";
+import { SqliteFindingStore } from "../../../app/dist/infrastructure/persistence/sqlite-finding-store.js";
+import { SqliteJobStore } from "../../../app/dist/infrastructure/persistence/sqlite-job-store.js";
 import { SqliteFindingPageQuery } from "../../../app/dist/infrastructure/persistence/sqlite-finding-page-query.js";
 import { withTemporarySqliteDatabase } from "../../src/temporary-sqlite-database.js";
 import { StreamJsonReportReader } from "../../../app/dist/infrastructure/report/stream-json-report-reader.js";
@@ -60,10 +60,10 @@ async function main(): Promise<void> {
   const generationPeakHeapUsed = sampler.peakHeapUsed;
   sampler.peakHeapUsed = 0;
 
-  const metrics = await withTemporarySqliteDatabase(silentLogger, async (prisma) => {
+  const metrics = await withTemporarySqliteDatabase(silentLogger, async (database) => {
     const scanId = "memory-regression";
-    await new PrismaJobStore(prisma).createJob({ id: scanId, repositoryUrl: "https://github.com/OWASP/NodeGoat" });
-    const persistentStore = new PrismaFindingStore(prisma, new SqliteFindingPageQuery(prisma));
+    await new SqliteJobStore(database).createJob({ id: scanId, repositoryUrl: "https://github.com/OWASP/NodeGoat" });
+    const persistentStore = new SqliteFindingStore(database, new SqliteFindingPageQuery(database));
     const store = new MeasuringFindingStore(persistentStore, sampler);
     const service = new ReportProcessingService(new StreamJsonReportReader(), store, silentLogger);
     const parsedCount = await service.process(scanId, reportPath);

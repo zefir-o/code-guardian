@@ -5,10 +5,10 @@ import { RepositoryUrlPolicy } from "./domain/repository-url.js";
 import { NodeWorkspaceManager } from "./infrastructure/filesystem/node-workspace-manager.js";
 import { GitRepositoryCloner } from "./infrastructure/git/git-repository-cloner.js";
 import { createPinoLogger, PinoLogger } from "./infrastructure/logging/pino-logger.js";
-import { createPrismaClient } from "./infrastructure/persistence/create-prisma-client.js";
-import { PrismaFindingStore } from "./infrastructure/persistence/prisma-finding-store.js";
-import { PrismaJobStore } from "./infrastructure/persistence/prisma-job-store.js";
-import { PrismaUnitOfWork } from "./infrastructure/persistence/prisma-unit-of-work.js";
+import { createSqliteDatabase } from "./infrastructure/persistence/create-sqlite-database.js";
+import { SqliteFindingStore } from "./infrastructure/persistence/sqlite-finding-store.js";
+import { SqliteJobStore } from "./infrastructure/persistence/sqlite-job-store.js";
+import { SqliteUnitOfWork } from "./infrastructure/persistence/sqlite-unit-of-work.js";
 import { SqliteFindingPageQuery } from "./infrastructure/persistence/sqlite-finding-page-query.js";
 import { StreamJsonReportReader } from "./infrastructure/report/stream-json-report-reader.js";
 import { LocalTrivyScanner } from "./infrastructure/scanner/local-trivy-scanner.js";
@@ -32,7 +32,7 @@ export async function main(): Promise<void> {
   const config = loadConfig();
   const fastifyLogger = createPinoLogger(config.logLevel);
   const logger: Logger = new PinoLogger(fastifyLogger);
-  const prisma = createPrismaClient();
+  const database = createSqliteDatabase();
   let serverPool: TrivyServerPool | undefined;
   let workers: WorkerPool | undefined;
   let app: WebServer | undefined;
@@ -65,14 +65,14 @@ export async function main(): Promise<void> {
       closing.push(attempt("Trivy server pool", () => currentServerPool.stop()));
     }
     await Promise.all(closing);
-    await attempt("database", () => prisma.$disconnect());
+    await attempt("database", () => database.close());
     return successful;
   };
 
   try {
-    const jobs = new PrismaJobStore(prisma);
-    const findings = new PrismaFindingStore(prisma, new SqliteFindingPageQuery(prisma));
-    const unitOfWork = new PrismaUnitOfWork(prisma);
+    const jobs = new SqliteJobStore(database);
+    const findings = new SqliteFindingStore(database, new SqliteFindingPageQuery(database));
+    const unitOfWork = new SqliteUnitOfWork(database);
     const lifecycle = new ScanLifecycle(unitOfWork);
     const submissions = new ScanSubmissionBatcher(
       unitOfWork,
@@ -107,10 +107,16 @@ export async function main(): Promise<void> {
     if (config.trivyMode === "server") {
       serverPool = new TrivyServerPool(config.trivyServers, logger);
       await serverPool.start();
-      scanner = new ServerTrivyScanner(serverPool, logger, config.trivyToken);
+      scanner = new ServerTrivyScanner(
+        serverPool,
+        logger,
+        config.trivyToken,
+        undefined,
+        config.trivyTimeoutMs,
+      );
       availability = new TrivyServerAvailability(serverPool);
     } else {
-      scanner = new LocalTrivyScanner(logger);
+      scanner = new LocalTrivyScanner(logger, undefined, config.trivyTimeoutMs);
       availability = new AlwaysAvailableScanner();
     }
 
@@ -144,7 +150,7 @@ export async function main(): Promise<void> {
       closeWebServer: () => webServer.close(),
       forceCloseWebServer: () => webServer.forceClose(),
       stopServerPool: () => serverPool?.stop(),
-      disconnectDatabase: () => prisma.$disconnect(),
+      disconnectDatabase: () => database.close(),
     }, logger, config.shutdownTimeoutMs, () => {
       // Cooperative cancellation is best-effort. A stalled stream, driver, or
       // cleanup operation must not keep the process alive beyond the deadline.

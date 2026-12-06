@@ -48,18 +48,18 @@ docker run --rm --network "$network" \
 
 docker compose -p "$project" exec -T -e EXPECTED_JOB_COUNT="$expected_jobs" app node -e '
   (async () => {
-    const { createPrismaClient } = await import("/app/dist/infrastructure/persistence/create-prisma-client.js");
-    const prisma = createPrismaClient();
+    const { createSqliteDatabase } = await import("/app/dist/infrastructure/persistence/create-sqlite-database.js");
+    const database = createSqliteDatabase();
     try {
-      const jobs = await prisma.job.count();
-      const queuedEvents = await prisma.jobEvent.count({ where: { status: "Queued" } });
+      const jobs = Number(database.get(`SELECT COUNT(*) AS "count" FROM "jobs"`)?.count ?? 0);
+      const queuedEvents = Number(database.get(`SELECT COUNT(*) AS "count" FROM "job_events" WHERE "status" = "Queued"`)?.count ?? 0);
       const expected = Number(process.env.EXPECTED_JOB_COUNT);
       if (jobs !== expected || queuedEvents !== expected) {
         throw new Error(`expected ${expected} jobs and Queued events, received ${jobs} and ${queuedEvents}`);
       }
       console.log(JSON.stringify({ jobs, queuedEvents }));
     } finally {
-      await prisma.$disconnect();
+      await database.close();
     }
   })().catch((error) => {
     console.error(error);

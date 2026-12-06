@@ -22,6 +22,7 @@ printf '{"stage":"migrations","peakBytes":%s}\n' "$(<"$peak_path")"
 node /app/dist/index.js >"$log" 2>&1 &
 service_pid=$!
 monitor_pid=
+evictor_pid=
 cleanup_service() {
   if kill -0 "$service_pid" 2>/dev/null; then
     kill -TERM "$service_pid" 2>/dev/null || true
@@ -34,9 +35,16 @@ cleanup_monitor() {
     wait "$monitor_pid" 2>/dev/null || true
   fi
 }
+cleanup_evictor() {
+  if [[ -n "$evictor_pid" ]] && kill -0 "$evictor_pid" 2>/dev/null; then
+    kill -TERM "$evictor_pid" 2>/dev/null || true
+    wait "$evictor_pid" 2>/dev/null || true
+  fi
+}
 cleanup_workload() {
   cleanup_service
   cleanup_monitor
+  cleanup_evictor
 }
 trap cleanup_workload EXIT
 
@@ -51,7 +59,20 @@ done
 [[ "$ready" == "true" ]]
 printf '{"stage":"ready","peakBytes":%s}\n' "$(<"$peak_path")"
 
-bash /verification/scripts/memory/process-monitor.sh "$monitor_result" "$service_pid" &
+if [[ "${EVICT_PAGE_CACHE:-false}" == "true" ]]; then
+  while true; do
+    vmtouch -e -q /workspace/code-guardian >/dev/null 2>&1 || true
+    sleep 0.5
+  done &
+  evictor_pid=$!
+fi
+
+samples_path=
+if [[ "${PROCESS_SAMPLES:-false}" == "true" ]]; then
+  samples_path=/tmp/code-guardian-process-samples.jsonl
+  rm -f "$samples_path"
+fi
+bash /verification/scripts/memory/process-monitor.sh "$monitor_result" "$service_pid" "$samples_path" &
 monitor_pid=$!
 git --version
 trivy --version

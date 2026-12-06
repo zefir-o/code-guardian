@@ -1,21 +1,25 @@
-import { Prisma, type Vulnerability } from "../../generated/prisma/client.js";
 import { CRITICAL_VULNERABILITY_OVERHEAD_BYTES } from "../../domain/critical-vulnerability.js";
-import type { FindingPageQuery } from "./finding-page-query.js";
-import { runStoreOperation, type PrismaStoreClient } from "./prisma-store-client.js";
+import type { FindingPageQuery, StoredVulnerability } from "./finding-page-query.js";
+import { runStoreOperation, type SqliteStoreClient } from "./sqlite-store-client.js";
 
 export class SqliteFindingPageQuery implements FindingPageQuery {
-  constructor(private readonly prisma: PrismaStoreClient) {}
+  constructor(private readonly sqlite: SqliteStoreClient) {}
 
   async execute(
     scanId: string,
     cursor: number | undefined,
     limit: number,
     maxPageBytes: number,
-  ): Promise<Vulnerability[]> {
-    const cursorPredicate = cursor === undefined ? Prisma.empty : Prisma.sql`AND "id" > ${cursor}`;
-    return runStoreOperation(
-      this.prisma,
-      (client) => client.$queryRaw<Vulnerability[]>`
+  ): Promise<StoredVulnerability[]> {
+    const cursorPredicate = cursor === undefined ? "" : 'AND "id" > ?';
+    const parameters = [
+      scanId,
+      ...(cursor === undefined ? [] : [cursor]),
+      limit + 1,
+      maxPageBytes,
+      limit + 1,
+    ];
+    return runStoreOperation(this.sqlite, (client) => client.all<StoredVulnerability>(`
       WITH "candidates" AS (
         SELECT
           "id", "jobId", "VulnerabilityID", "PkgName", "InstalledVersion", "FixedVersion", "Title", "Severity",
@@ -28,9 +32,9 @@ export class SqliteFindingPageQuery implements FindingPageQuery {
             + COALESCE(LENGTH(CAST("Severity" AS BLOB)), 0)
           AS "findingBytes"
         FROM "vulnerabilities"
-        WHERE "jobId" = ${scanId} ${cursorPredicate}
+        WHERE "jobId" = ? ${cursorPredicate}
         ORDER BY "id" ASC
-        LIMIT ${limit + 1}
+        LIMIT ?
       ), "measured" AS (
         SELECT
           "candidates".*,
@@ -44,10 +48,9 @@ export class SqliteFindingPageQuery implements FindingPageQuery {
       )
       SELECT "id", "jobId", "VulnerabilityID", "PkgName", "InstalledVersion", "FixedVersion", "Title", "Severity"
       FROM "measured"
-      WHERE "previousBytes" < ${maxPageBytes}
+      WHERE "previousBytes" < ?
       ORDER BY "id" ASC
-      LIMIT ${limit + 1}
-    `,
-    );
+      LIMIT ?
+    `, parameters));
   }
 }

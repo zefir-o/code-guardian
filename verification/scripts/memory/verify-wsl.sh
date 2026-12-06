@@ -4,7 +4,7 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 cd "$root"
 evidence_dir="${EVIDENCE_DIR:-$root/tmp/memory-evidence}"
-image=code-guardian:node24.14.1-trivy0.77.0
+image="${IMAGE_REF:-code-guardian:node24.14.1-trivy0.77.0}"
 mkdir -p "$evidence_dir"
 
 remove_container() {
@@ -31,12 +31,15 @@ run_workload() {
   if [[ "$mode" == "fixture-200m" || "$mode" == "fixture-256m" ]]; then
     prepared_fixture_mount=(--volume "$evidence_dir/code-guardian-525m-fixture.json:/fixture/trivy-fixture.json:ro")
   fi
-  local compose=(docker compose)
+  local compose=(docker compose -f docker-compose.yml)
+  if [[ -n "${CGROUP_PARENT:-}" ]]; then
+    compose+=(-f verification/scripts/memory/cgroup-parent.yml)
+  fi
   if [[ "$service" == "disk-full" ]]; then
     workspace_mount=()
   fi
   if [[ "$service" != "app" ]]; then
-    compose+=(-f docker-compose.yml -f docker-compose.verification.yml)
+    compose+=(-f docker-compose.verification.yml)
   fi
   remove_container "$name"
   rm -f "$evidence_dir/$mode.json" "$evidence_dir/$mode.container.json" \
@@ -64,6 +67,7 @@ run_workload() {
   docker cp "$name:/tmp/code-guardian-api.log" "$evidence_dir/$mode.api.log" >/dev/null 2>&1 || true
   docker cp "$name:/tmp/code-guardian-api-evidence.json" "$evidence_dir/$mode.api-client.json" >/dev/null 2>&1 || true
   docker cp "$name:/tmp/code-guardian-process-evidence.json" "$evidence_dir/$mode.process-monitor.json" >/dev/null 2>&1 || true
+  docker cp "$name:/tmp/code-guardian-process-samples.jsonl" "$evidence_dir/$mode.process-samples.jsonl" >/dev/null 2>&1 || true
   docker cp "$name:/tmp/large-repository-facts.jsonl" "$evidence_dir/$mode.repository-facts.jsonl" >/dev/null 2>&1 || true
   if [[ "$mode" == "large-repository" ]]; then
     local workspace_source workspace_residue workspace_revision repository_path
@@ -226,6 +230,22 @@ case "${1:-}" in
       bash /verification/scripts/memory/api-workload.sh local
     ;;
   large-repository)
+    if [[ -n "${CGROUP_MEMORY_HIGH:-}" ]]; then
+      : "${CGROUP_PARENT:?CGROUP_PARENT is required with CGROUP_MEMORY_HIGH}"
+      : "${CGROUP_PARENT_PATH:?CGROUP_PARENT_PATH is required with CGROUP_MEMORY_HIGH}"
+      if ! [[ "$CGROUP_MEMORY_HIGH" =~ ^[0-9]+$ ]] \
+        || (( 10#$CGROUP_MEMORY_HIGH <= 0 || 10#$CGROUP_MEMORY_HIGH >= 200000000 )) \
+        || ! [[ "$CGROUP_PARENT" =~ ^[a-zA-Z0-9_.-]+\.slice$ ]] \
+        || [[ "$CGROUP_PARENT_PATH" != /sys/fs/cgroup/* || "$CGROUP_PARENT_PATH" == *..* ]] \
+        || [[ -e "$CGROUP_PARENT_PATH" ]]; then
+        echo "memory-high requires a new safe cgroup path, a .slice parent, and 0 < CGROUP_MEMORY_HIGH < 200000000" >&2
+        exit 2
+      fi
+      export CGROUP_PARENT
+      mkdir -p "$CGROUP_PARENT_PATH"
+      printf '%s\n' "$CGROUP_MEMORY_HIGH" >"$CGROUP_PARENT_PATH/memory.high"
+      trap 'rmdir "$CGROUP_PARENT_PATH" >/dev/null 2>&1 || true' EXIT
+    fi
     clone_max_bytes="${CLONE_MAX_BYTES:-4294967296}"
     min_clone_bytes="${MIN_CLONE_BYTES:-1073741824}"
     if ! [[ "$clone_max_bytes" =~ ^[0-9]+$ && "$min_clone_bytes" =~ ^[0-9]+$ ]] \
@@ -242,6 +262,11 @@ case "${1:-}" in
       GIT_MEMORY_MITIGATION="${GIT_MEMORY_MITIGATION:-false}" \
       GIT_SPLIT_CHECKOUT="${GIT_SPLIT_CHECKOUT:-false}" \
       GIT_SINGLE_WORKER_CHECKOUT="${GIT_SINGLE_WORKER_CHECKOUT:-false}" \
+      TRIVY_USE_FS_CACHE="${TRIVY_USE_FS_CACHE:-false}" \
+      TRIVY_SKIP_GIT_DIR="${TRIVY_SKIP_GIT_DIR:-false}" \
+      TRIVY_TWO_STAGE="${TRIVY_TWO_STAGE:-false}" \
+      PROCESS_SAMPLES="${PROCESS_SAMPLES:-false}" \
+      EVICT_PAGE_CACHE="${EVICT_PAGE_CACHE:-false}" \
       bash /verification/scripts/memory/api-workload.sh local
     ;;
   server)

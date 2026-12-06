@@ -12,7 +12,7 @@ The assignment's target repository is a GitHub fork of **OWASP NodeGoat**. The s
 2. Memory efficiency under the streaming constraint (pass/fail for the assignment).
 3. Robust error handling, type safety, and observability.
 
-**Current implementation status:** the core backend is implemented in strict ESM TypeScript with Fastify, Prisma/SQLite, Trivy local and server modes, a bounded worker pool, streaming CRITICAL-only report processing, durable job events, restart recovery, structured logging, graceful shutdown, and a 500 MiB+ fixture self-test. An optional React frontend provides validated API handling, bounded polling recovery, and cursor-paged result display. A separate operational benchmark harness provides seeded mixed-input, capped real-scan, load, soak, resume, resource-sampling, durable history, and reporting workflows without changing the production API. `README.md`, the npm lockfile, committed Prisma migrations, an application-local Dockerfile, root Compose runtime, WSL cgroup memory-verification harnesses, and a persistent unit/component/memory test suite are present.
+**Current implementation status:** the core backend is implemented in strict ESM TypeScript with Fastify, Node 24 `node:sqlite`/SQLite, Trivy local and server modes, a bounded worker pool, streaming CRITICAL-only report processing, durable job events, restart recovery, structured logging, graceful shutdown, and a 500 MiB+ fixture self-test. An optional React frontend provides validated API handling, bounded polling recovery, and cursor-paged result display. A separate operational benchmark harness provides seeded mixed-input, capped real-scan, load, soak, resume, resource-sampling, durable history, and reporting workflows without changing the production API. `README.md`, the npm lockfile, committed Prisma migrations, an application-local Dockerfile, root Compose runtime, WSL cgroup memory-verification harnesses, and a persistent unit/component/memory test suite are present.
 
 The authoritative assignment details are in `docs/Backend - Gadi .pdf`.
 
@@ -33,7 +33,8 @@ The authoritative assignment details are in `docs/Backend - Gadi .pdf`.
 - `bench/prisma/`: independent benchmark schema, migrations, and generated-client configuration.
 - `bench/scripts/`: benchmark CLI, Prisma/sampler launchers, and WSL orchestration with retained evidence and scoped cleanup.
 - `bench/test/`: benchmark suites and typed helpers; `bench/test/index.ts` is the explicit cross-platform entry point.
-- `README.md`: installation, configuration, API, server-pool, routine tests, memory self-test, and benchmark execution/reporting instructions.
+- `README.md`: short human quick start, API usage, common configuration, and test entry points.
+- `README-ai.md`: agent/reviewer installation, full configuration, server-pool, routine tests, memory self-test, benchmark, and acceptance/evidence instructions.
 - `app/package.json`, `app/package-lock.json`, `app/tsconfig.json`: production application dependencies, scripts, and strict ESM TypeScript configuration.
 - `verification/test/`: persistent application unit, component, and memory regression suites; `verification/test/index.ts` is the explicit cross-platform entry point, with typed shared helpers under `verification/test/helpers/`.
 - `verification/package.json`, `verification/package-lock.json`, `verification/tsconfig.json`, `verification/tsconfig.test.json`: independent verification tooling, fixture/self-test commands, and strict no-emit type-checking.
@@ -102,7 +103,7 @@ npm run build
 npm start
 ```
 
-Other application commands, also run from `app/`, are `npm run dev` and `npm run prisma:generate`.
+Other application commands, also run from `app/`, are `npm run dev` and `npm run prisma:deploy`.
 
 Install and operate the independent application-verification package from `verification/`:
 
@@ -137,9 +138,9 @@ The self-test creates a Finished job in an isolated temporary SQLite database, r
 
 ## Development conventions
 
-The implementation uses Node.js 20.19+ ESM, TypeScript `strict` with `noUncheckedIndexedAccess`, and constructor/function injection. Production application TypeScript uses `.js` import specifiers. The no-emit verification package permits `.ts` specifiers only for verification-local modules executed directly by native Node from the read-only Docker mount. Follow these existing conventions:
+The implementation uses Node.js 24+ ESM, TypeScript `strict` with `noUncheckedIndexedAccess`, and constructor/function injection. Production application TypeScript uses `.js` import specifiers. The no-emit verification package permits `.ts` specifiers only for verification-local modules executed directly by native Node from the read-only Docker mount. Follow these existing conventions:
 
-- **Clean architecture is the primary goal** (see Project overview). Domain and service code must not import controller or infrastructure implementations. Application-owned contracts live in `app/src/service/ports/`; Prisma, Trivy, Fastify, Pino, filesystem, subprocess, and `stream-json` implementations stay in outer adapters. Only `app/src/index.ts` selects concrete implementations.
+- **Clean architecture is the primary goal** (see Project overview). Domain and service code must not import controller or infrastructure implementations. Application-owned contracts live in `app/src/service/ports/`; Prisma CLI, Trivy, Fastify, Pino, filesystem, subprocess, and `stream-json` implementations stay in outer adapters. Only `app/src/index.ts` selects concrete implementations.
 - Preserve controller/service/worker separation. Workers coordinate use cases and ports without Trivy-specific scheduling; business policy belongs in domain/service code.
 - Keep `JobStore`, `FindingStore`, and `AuditTrail` cohesive and use `ScanUnitOfWork` for atomic job-state/audit transitions.
 - Use TypeScript interfaces for API and vulnerability data and avoid `any`.
@@ -160,7 +161,7 @@ From `bench/`, run the independent benchmark suite with `npm test` and its stric
 
 Use `node:test`, `node:assert/strict`, and typed mocks/fakes at subprocess, clock, network, persistence, workspace, and service-port boundaries. Exercise real domain/service policy and orchestration; use real streaming-parser I/O, Fastify injection, and migration-built disposable SQLite databases where component behavior matters. Restore globals and fake clocks after each test. Routine tests must not open listening ports, invoke real Git/Trivy, touch the configured development database, retain whole expected-finding collections, or leave temporary state.
 
-The routine memory regression streams 10,001 mixed-severity findings with ignored payloads and large retained CRITICAL fields through production report processing and the real Prisma/SQLite finding store in a `--max-old-space-size=64 --max-semi-space-size=1` child. It requires exactly 2,501 CRITICAL findings, writes no batch over 500 findings or 1 MiB, reports peak sampled heap and maximum RSS, and enforces 48 MiB sampled-heap and 192 MiB RSS budgets. Incorrect counts, missing metrics, OOM, non-zero exits, and budget excess fail the test.
+The routine memory regression streams 10,001 mixed-severity findings with ignored payloads and large retained CRITICAL fields through production report processing and the real Node 24 `node:sqlite`/SQLite finding store in a `--max-old-space-size=64 --max-semi-space-size=1` child. It requires exactly 2,501 CRITICAL findings, writes no batch over 500 findings or 1 MiB, reports peak sampled heap and maximum RSS, and enforces 48 MiB sampled-heap and 192 MiB RSS budgets. Incorrect counts, missing metrics, OOM, non-zero exits, and budget excess fail the test.
 
 The README-documented 525 MiB fixture self-test and WSL behavioral checks remain required acceptance layers. Through WSL Ubuntu, `bash verification/scripts/memory/verify-wsl.sh all` runs the missing-accounting and OOM negative controls, simultaneous 10K GET/POST workloads with an external client, a 525 MiB fixture, two real local scans, two server-mode scans, scanner failure, a real 1 MiB clone-cap failure, and low-disk behavior under Compose's configured `mem_limit: 200000000` with swap disabled. The harness validates Docker's configured values and the kernel's page-aligned effective limit, records whole-container peak/headroom and Trivy's observed `VmHWM`, and rejects missing accounting, OOM, or any peak above the effective limit; the routine process-local memory regression and final Node RSS are not whole-container acceptance evidence. The separate `local-200m` and `local-256m` commands explicitly run real local Git/Trivy/API scans and the 525 MiB fixture through their `verification`-profile Compose services at exactly 200,000,000 and 256,000,000 bytes respectively; they do not claim Trivy generated the fixture, and current peak failures must be reported rather than assumed passing. The separate `large-scan` command runs one real VS Code scan and is intentionally excluded from `all`; current results are documented as high-risk evidence rather than assumed passing compliance.
 
@@ -176,6 +177,6 @@ From `front/`, run the Vitest/Testing Library suite with `npm test` and the stri
 
 ## Delivery and deployment expectations
 
-The assignment requires submission as a public GitHub repository. `README.md` now documents local installation, configuration, API use, Trivy server pools, and the memory self-test. The configured GitHub `origin` is `git@github.com:zefir-o/code-guardian.git`; its visibility is not established by local Git configuration.
+The assignment requires submission as a public GitHub repository. `README.md` provides the human quick start; `README-ai.md` documents installation, full configuration, API use, Trivy server pools, and the memory self-test. The configured GitHub `origin` is `git@github.com:zefir-o/code-guardian.git`; its visibility is not established by local Git configuration.
 
 There is no Kubernetes manifest or production deployment process. The constrained Kubernetes pod remains a runtime assumption. Root Docker Compose configuration and WSL acceptance checks are implemented for local verification; passing evidence must cover every documented workload before the configuration is called compliant.

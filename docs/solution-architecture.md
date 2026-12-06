@@ -47,9 +47,9 @@ Three approaches were measured against the real shallow Linux repository. **Even
 
 Safe repository size and file-count limits are **not yet known**. Production-ready operation requires representative investigation and measurement, plus enforced configurable ceilings. `CLONE_MAX_BYTES` configures observed repository bytes; `CLONE_MAX_ENTRIES` configures directory entries visited by the size walk. Their defaults are guardrails, not proof that a repository will fit memory. See the detailed ADR-F05/F06 evidence and experiment READMEs.
 
-## Prisma caveat
+## SQLite runtime
 
-Prisma 7's internal debug history can retain inserted finding data. A localized workaround clears that history after batches. It depends on Prisma internals, so Prisma upgrades must rerun the memory tests.
+The application uses Node 24 `node:sqlite` behind the existing persistence ports. Prisma CLI remains only for deploying committed migrations; Prisma Client and the old debug-history workaround are removed. Root operations are serialized, and transaction/rollback, timestamp, finding-batch, and cursor behavior remain covered by component tests. `node:sqlite` is experimental, so Node upgrades must rerun persistence and memory acceptance.
 
 ## Scope
 

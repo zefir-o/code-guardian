@@ -3,6 +3,7 @@ set -u
 
 result_path="${1:?monitor result path is required}"
 service_pid="${2:?service process id is required}"
+samples_path="${3:-}"
 max_git=0
 max_managed_git=0
 max_trivy=0
@@ -72,6 +73,10 @@ while true; do
       file) file=$value ;;
     esac
   done </sys/fs/cgroup/memory.stat
+  if [[ -n "$samples_path" ]]; then
+    printf '{"time":%s,"current":%s,"anon":%s,"file":%s,"serviceRss":%s,"gitRss":%s,"trivyRss":%s,"gitCount":%s,"trivyCount":%s}\n' \
+      "$(date +%s%3N)" "$current" "$anon" "$file" "$service_rss" "$git_rss" "$trivy_rss" "$git_count" "$trivy_count" >>"$samples_path"
+  fi
   if [[ "$first" == "true" ]] || (( git_count > max_git || managed_git_count > max_managed_git || trivy_count > max_trivy || managed_trivy_count > max_managed_trivy || service_rss > max_service_rss || git_rss > max_git_rss || trivy_rss > max_trivy_rss || trivy_hwm > max_trivy_hwm || current > max_current || anon > max_anon || file > max_file )); then
     first=false
     (( git_count > max_git )) && max_git=$git_count

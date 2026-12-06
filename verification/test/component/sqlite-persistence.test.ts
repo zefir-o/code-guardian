@@ -4,39 +4,42 @@ import { stat } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import type { DatabaseSync } from "node:sqlite";
 
-import { PrismaAuditTrail } from "../../../app/dist/infrastructure/persistence/prisma-audit-trail.js";
-import { PrismaFindingStore } from "../../../app/dist/infrastructure/persistence/prisma-finding-store.js";
-import { PrismaJobStore } from "../../../app/dist/infrastructure/persistence/prisma-job-store.js";
-import { PrismaUnitOfWork } from "../../../app/dist/infrastructure/persistence/prisma-unit-of-work.js";
-import { createPrismaClient, resolveApplicationDatabaseUrl } from "../../../app/dist/infrastructure/persistence/create-prisma-client.js";
+import { SqliteAuditTrail } from "../../../app/dist/infrastructure/persistence/sqlite-audit-trail.js";
+import { SqliteFindingStore } from "../../../app/dist/infrastructure/persistence/sqlite-finding-store.js";
+import { SqliteJobStore } from "../../../app/dist/infrastructure/persistence/sqlite-job-store.js";
+import { SqliteUnitOfWork } from "../../../app/dist/infrastructure/persistence/sqlite-unit-of-work.js";
+import { createSqliteDatabase, resolveApplicationDatabaseUrl } from "../../../app/dist/infrastructure/persistence/create-sqlite-database.js";
 import { SqliteFindingPageQuery } from "../../../app/dist/infrastructure/persistence/sqlite-finding-page-query.js";
+import { SqliteDatabase } from "../../../app/dist/infrastructure/persistence/sqlite-store-client.js";
 import { criticalVulnerabilitySizeBytes } from "../../../app/dist/domain/critical-vulnerability.js";
 import { withTemporarySqliteDatabase } from "../../src/temporary-sqlite-database.js";
 import { ScanLifecycle } from "../../../app/dist/service/scan-lifecycle.js";
 import { createFinding, deferred, silentLogger } from "../helpers/factories.js";
 import { temporaryDirectory } from "../helpers/temporary-directory.js";
 
-test("Prisma stores preserve job, finding, audit, transaction, and recovery behavior", async () => {
-  const databaseFile = await withTemporarySqliteDatabase(silentLogger, async (prisma) => {
-    const databases = await prisma.$queryRaw<Array<{ name: string; file: string }>>`PRAGMA database_list`;
+test("SQLite stores preserve job, finding, audit, transaction, and recovery behavior", async () => {
+  const databaseFile = await withTemporarySqliteDatabase(silentLogger, async (database) => {
+    const databases = database.all<{ name: string; file: string }>("PRAGMA database_list");
     const mainDatabase = databases.find((database) => database.name === "main")?.file;
     assert.ok(mainDatabase);
     assert.match(mainDatabase, /code-guardian-self-test-/);
 
-    const jobs = new PrismaJobStore(prisma);
-    const findings = new PrismaFindingStore(prisma, new SqliteFindingPageQuery(prisma));
-    const audit = new PrismaAuditTrail(prisma);
-    const unitOfWork = new PrismaUnitOfWork(prisma);
+    const jobs = new SqliteJobStore(database);
+    const findings = new SqliteFindingStore(database, new SqliteFindingPageQuery(database));
+    const audit = new SqliteAuditTrail(database);
+    const unitOfWork = new SqliteUnitOfWork(database);
     const lifecycle = new ScanLifecycle(unitOfWork);
 
     const first = await jobs.createJob({ id: "first", repositoryUrl: "https://github.com/one/repo" });
     await jobs.createJob({ id: "second", repositoryUrl: "https://github.com/two/repo" });
     assert.equal(first.status, "Queued");
-    const timestampStorage = await prisma.$queryRaw<Array<{ storage: string }>>`
-      SELECT typeof("createdAt") AS "storage" FROM "jobs" WHERE "id" = ${"first"}
-    `;
-    assert.equal(timestampStorage[0]?.storage, "integer", "Prisma 6 timestamp representation must remain compatible");
+    const timestampStorage = database.all<{ storage: string }>(
+      'SELECT typeof("createdAt") AS "storage" FROM "jobs" WHERE "id" = ?',
+      ["first"],
+    );
+    assert.equal(timestampStorage[0]?.storage, "integer", "the existing unixepoch-ms representation must remain compatible");
     assert.equal(first.errorCode, null);
     assert.equal(await jobs.getJob("missing"), undefined);
     assert.equal(await jobs.countQueued(), 2);
@@ -72,7 +75,7 @@ test("Prisma stores preserve job, finding, audit, transaction, and recovery beha
     assert.deepEqual(await findings.getPage("first", fullFinalPage.nextCursor, 1), { findings: [] });
     const repeated = createFinding({ VulnerabilityID: "CVE-BYTE", Title: "x".repeat(256) });
     await findings.appendBatch("second", [repeated, repeated, repeated]);
-    const byteBounded = new PrismaFindingStore(prisma, new SqliteFindingPageQuery(prisma), criticalVulnerabilitySizeBytes(repeated) * 2);
+    const byteBounded = new SqliteFindingStore(database, new SqliteFindingPageQuery(database), criticalVulnerabilitySizeBytes(repeated) * 2);
     const bytePageOne = await byteBounded.getPage("second", undefined, 500);
     assert.equal(bytePageOne.findings.length, 2);
     assert.ok(bytePageOne.nextCursor);
@@ -86,9 +89,9 @@ test("Prisma stores preserve job, finding, audit, transaction, and recovery beha
     await jobs.createJob({ id: "oversized", repositoryUrl: "https://github.com/oversized/repo" });
     const oversized = createFinding({ VulnerabilityID: "CVE-OVERSIZED", Title: "x".repeat(1024) });
     await findings.appendBatch("oversized", [oversized]);
-    const strictPageBudget = new PrismaFindingStore(
-      prisma,
-      new SqliteFindingPageQuery(prisma),
+    const strictPageBudget = new SqliteFindingStore(
+      database,
+      new SqliteFindingPageQuery(database),
       criticalVulnerabilitySizeBytes(oversized) - 1,
     );
     await assert.rejects(
@@ -96,12 +99,13 @@ test("Prisma stores preserve job, finding, audit, transaction, and recovery beha
       /stored finding exceeds the .* page budget/,
     );
 
-    const keysetPlan = await prisma.$queryRaw<Array<{ detail: string }>>`
-      EXPLAIN QUERY PLAN
-      SELECT id FROM vulnerabilities
-      WHERE jobId = ${"first"} AND id > ${1}
-      ORDER BY id ASC LIMIT ${2}
-    `;
+    const keysetPlan = database.all<{ detail: string }>(
+      `EXPLAIN QUERY PLAN
+       SELECT id FROM vulnerabilities
+       WHERE jobId = ? AND id > ?
+       ORDER BY id ASC LIMIT ?`,
+      ["first", 1, 2],
+    );
     assert.match(
       keysetPlan.map((step) => step.detail).join("\n"),
       /USING (?:COVERING )?INDEX "?vulnerabilities_jobId_id_idx"?/,
@@ -112,7 +116,10 @@ test("Prisma stores preserve job, finding, audit, transaction, and recovery beha
 
     await audit.record({ scanId: "second", status: "Queued" });
     assert.equal(await lifecycle.claimQueuedJobById("second") !== undefined, true);
-    const secondEvents = await prisma.jobEvent.findMany({ where: { jobId: "second" }, orderBy: { id: "asc" } });
+    const secondEvents = database.all<{ status: string }>(
+      'SELECT "status" FROM "job_events" WHERE "jobId" = ? ORDER BY "id" ASC',
+      ["second"],
+    );
     assert.deepEqual(secondEvents.map((event) => event.status), ["Queued", "Scanning"]);
 
     await assert.rejects(unitOfWork.run(async ({ jobs: transactionJobs, audit: transactionAudit }) => {
@@ -121,14 +128,21 @@ test("Prisma stores preserve job, finding, audit, transaction, and recovery beha
       throw new Error("rollback now");
     }), /rollback now/);
     assert.equal(await jobs.getJob("rolled-back"), undefined);
-    assert.equal(await prisma.jobEvent.count({ where: { jobId: "rolled-back" } }), 0);
+    const rolledBackEvents = database.get<{ count: number }>(
+      'SELECT COUNT(*) AS "count" FROM "job_events" WHERE "jobId" = ?',
+      ["rolled-back"],
+    );
+    assert.equal(Number(rolledBackEvents?.count ?? 0), 0);
 
     assert.equal(await lifecycle.recoverInterruptedJobs(), 2);
     const recovered = await jobs.getJob("first");
     assert.equal(recovered?.status, "Failed");
     assert.equal(recovered?.errorCode, "SERVICE_RESTARTED");
     assert.equal(recovered?.error, "service restarted");
-    const recoveryEvents = await prisma.jobEvent.findMany({ where: { jobId: "first", status: "Failed" } });
+    const recoveryEvents = database.all<{ error: string | null }>(
+      'SELECT "error" FROM "job_events" WHERE "jobId" = ? AND "status" = ? ORDER BY "id" ASC',
+      ["first", "Failed"],
+    );
     assert.equal(recoveryEvents.length, 1);
     assert.equal(recoveryEvents[0]?.error, "service restarted");
     assert.equal((await jobs.getJob("second"))?.status, "Failed");
@@ -141,10 +155,10 @@ test("Prisma stores preserve job, finding, audit, transaction, and recovery beha
 });
 
 test("root finding writes cannot join and roll back with an unrelated unit of work", async () => {
-  await withTemporarySqliteDatabase(silentLogger, async (prisma) => {
-    const jobs = new PrismaJobStore(prisma);
-    const findings = new PrismaFindingStore(prisma, new SqliteFindingPageQuery(prisma));
-    const unitOfWork = new PrismaUnitOfWork(prisma);
+  await withTemporarySqliteDatabase(silentLogger, async (database) => {
+    const jobs = new SqliteJobStore(database);
+    const findings = new SqliteFindingStore(database, new SqliteFindingPageQuery(database));
+    const unitOfWork = new SqliteUnitOfWork(database);
     await jobs.createJob({ id: "finding-owner", repositoryUrl: "https://github.com/one/repo" });
 
     const transactionStarted = deferred<void>();
@@ -173,10 +187,10 @@ test("root finding writes cannot join and roll back with an unrelated unit of wo
 });
 
 test("aborts a finding write after the root-client lock wait without writing on release", async () => {
-  await withTemporarySqliteDatabase(silentLogger, async (prisma) => {
-    const jobs = new PrismaJobStore(prisma);
-    const findings = new PrismaFindingStore(prisma, new SqliteFindingPageQuery(prisma));
-    const unitOfWork = new PrismaUnitOfWork(prisma);
+  await withTemporarySqliteDatabase(silentLogger, async (database) => {
+    const jobs = new SqliteJobStore(database);
+    const findings = new SqliteFindingStore(database, new SqliteFindingPageQuery(database));
+    const unitOfWork = new SqliteUnitOfWork(database);
     await jobs.createJob({ id: "finding-owner", repositoryUrl: "https://github.com/one/repo" });
 
     const transactionStarted = deferred<void>();
@@ -232,14 +246,15 @@ test("Prisma CLI and runtime database selectors resolve consistently", async (t)
   });
   assert.equal(migration.status, 0, `${migration.stdout}\n${migration.stderr}`);
 
-  const prisma = createPrismaClient();
+  const database = createSqliteDatabase();
   try {
-    const databases = await prisma.$queryRaw<Array<{ name: string; file: string }>>`PRAGMA database_list`;
+    const databases = database.all<{ name: string; file: string }>("PRAGMA database_list");
     const mainDatabase = databases.find((database) => database.name === "main")?.file;
     assert.equal(mainDatabase?.replaceAll("\\", "/"), databaseFile);
-    assert.equal(await prisma.job.count(), 0, "the runtime must read the database migrated through the CLI");
+    const jobCount = database.get<{ count: number }>('SELECT COUNT(*) AS "count" FROM "jobs"');
+    assert.equal(Number(jobCount?.count ?? 0), 0, "the runtime must read the database migrated through the CLI");
   } finally {
-    await prisma.$disconnect();
+    await database.close();
   }
 
   const packageRelative = resolveApplicationDatabaseUrl("file:./data/code-guardian.db");
@@ -249,4 +264,25 @@ test("Prisma CLI and runtime database selectors resolve consistently", async (t)
   assert.throws(() => resolveApplicationDatabaseUrl("postgres://localhost/jobs"), /must start with file:/);
   assert.throws(() => resolveApplicationDatabaseUrl("file:"), /must name a SQLite file/);
   assert.throws(() => resolveApplicationDatabaseUrl("file:jobs.db?mode=rw"), /without query parameters/);
+});
+
+test("physically closes SQLite when optimization fails and rejects new work", async () => {
+  const cause = new Error("disk full during optimization");
+  const calls: string[] = [];
+  const database = {
+    exec(sql: string): void {
+      calls.push(sql);
+      if (sql === "PRAGMA optimize") throw cause;
+    },
+    close(): void { calls.push("close"); },
+  } as unknown as DatabaseSync;
+  const client = new SqliteDatabase(database);
+
+  const closing = client.close();
+  await assert.rejects(client.runExclusive(() => undefined), /closed or closing/);
+  await assert.rejects(closing, cause);
+  assert.deepEqual(calls.slice(-2), ["PRAGMA optimize", "close"]);
+
+  await client.close();
+  assert.equal(calls.filter((call) => call === "close").length, 1);
 });

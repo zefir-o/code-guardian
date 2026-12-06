@@ -41,7 +41,6 @@ export class FakeProcessControl implements CommandProcessControl {
     args: readonly string[];
     options: CommandSpawnOptions;
   }> = [];
-  currentProcessGroupId = 65_535;
   killError?: Error;
   spawnError?: Error;
 
@@ -50,10 +49,6 @@ export class FakeProcessControl implements CommandProcessControl {
   kill(pid: number, signal: NodeJS.Signals): void {
     this.kills.push({ pid, signal });
     if (this.killError) throw this.killError;
-  }
-
-  getProcessGroupId(_pid: number): number {
-    return this.currentProcessGroupId;
   }
 
   spawn(command: string, args: readonly string[], options: CommandSpawnOptions): CommandChild {

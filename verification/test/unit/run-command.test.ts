@@ -148,11 +148,10 @@ test("terminates the detached POSIX process group and escalates the whole group"
   await assert.rejects(completion, { name: "CommandExecutionError", reason: "timeout" });
 });
 
-test("does not signal the current POSIX process group", async (t) => {
+test("aborts a detached POSIX process group without an unavailable getpgid lookup", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const child = new FakeChild(410);
   const processes = new FakeProcessControl("linux");
-  processes.currentProcessGroupId = 410;
   const controller = new AbortController();
   const completion = runCommand(
     options({ signal: controller.signal }),
@@ -161,11 +160,13 @@ test("does not signal the current POSIX process group", async (t) => {
   );
 
   controller.abort();
-  assert.deepEqual(processes.kills, []);
-  assert.deepEqual(child.killSignals, ["SIGTERM"]);
+  assert.deepEqual(processes.kills, [{ pid: -410, signal: "SIGTERM" }]);
+  assert.deepEqual(child.killSignals, []);
   t.mock.timers.tick(5_000);
-  assert.deepEqual(processes.kills, []);
-  assert.deepEqual(child.killSignals, ["SIGTERM", "SIGKILL"]);
+  assert.deepEqual(processes.kills, [
+    { pid: -410, signal: "SIGTERM" },
+    { pid: -410, signal: "SIGKILL" },
+  ]);
   child.close(null, "SIGKILL");
   await assert.rejects(completion, { name: "CommandExecutionError", reason: "aborted" });
 });

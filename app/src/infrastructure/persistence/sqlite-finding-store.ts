@@ -1,15 +1,13 @@
-import type { Vulnerability } from "../../generated/prisma/client.js";
 import { criticalVulnerabilitySizeBytes } from "../../domain/critical-vulnerability.js";
 import type { CriticalVulnerability } from "../../domain/scan.js";
 import type { FindingPage, FindingStore } from "../../service/ports/finding-store.js";
-import type { FindingPageQuery } from "./finding-page-query.js";
-import { runStoreOperation, type PrismaStoreClient } from "./prisma-store-client.js";
-import { releasePrismaDebugHistory } from "./release-prisma-debug-history.js";
+import type { FindingPageQuery, StoredVulnerability } from "./finding-page-query.js";
+import { runStoreOperation, type SqliteStoreClient } from "./sqlite-store-client.js";
 
 const BATCH_SIZE = 500;
 export const FINDING_PAGE_BYTES = 1024 ** 2;
 
-function toFinding(finding: Vulnerability): CriticalVulnerability {
+function toFinding(finding: StoredVulnerability): CriticalVulnerability {
   return {
     VulnerabilityID: finding.VulnerabilityID,
     PkgName: finding.PkgName,
@@ -20,9 +18,9 @@ function toFinding(finding: Vulnerability): CriticalVulnerability {
   };
 }
 
-export class PrismaFindingStore implements FindingStore {
+export class SqliteFindingStore implements FindingStore {
   constructor(
-    private readonly prisma: PrismaStoreClient,
+    private readonly sqlite: SqliteStoreClient,
     private readonly pageQuery: FindingPageQuery,
     private readonly maxPageBytes = FINDING_PAGE_BYTES,
   ) {
@@ -39,15 +37,28 @@ export class PrismaFindingStore implements FindingStore {
     for (let offset = 0; offset < findings.length; offset += BATCH_SIZE) {
       signal?.throwIfAborted();
       const batch = findings.slice(offset, offset + BATCH_SIZE);
-      const data = batch.map((finding) => ({ jobId: scanId, ...finding }));
-      try {
-        await runStoreOperation(this.prisma, (client) => {
-          signal?.throwIfAborted();
-          return client.vulnerability.createMany({ data });
-        });
-      } finally {
-        releasePrismaDebugHistory();
-      }
+      const placeholders = batch.map(() => "(?, ?, ?, ?, ?, ?, ?)").join(",");
+      const values = batch.flatMap((finding) => [
+        scanId,
+        finding.VulnerabilityID,
+        finding.PkgName,
+        finding.InstalledVersion,
+        finding.FixedVersion,
+        finding.Title,
+        finding.Severity,
+      ]);
+      await runStoreOperation(this.sqlite, (client) => {
+        signal?.throwIfAborted();
+        const inserted = client.run(
+          `INSERT INTO "vulnerabilities"
+            ("jobId", "VulnerabilityID", "PkgName", "InstalledVersion", "FixedVersion", "Title", "Severity")
+            VALUES ${placeholders}`,
+          values,
+        );
+        if (Number(inserted.changes) !== batch.length) {
+          throw new Error(`SQLite finding batch wrote ${inserted.changes} of ${batch.length} rows`);
+        }
+      }, signal);
     }
   }
 
@@ -88,9 +99,12 @@ export class PrismaFindingStore implements FindingStore {
   }
 
   async count(scanId: string): Promise<number> {
-    return runStoreOperation(
-      this.prisma,
-      (client) => client.vulnerability.count({ where: { jobId: scanId } }),
-    );
+    return runStoreOperation(this.sqlite, (client) => {
+      const row = client.get<{ count: number }>(
+        'SELECT COUNT(*) AS "count" FROM "vulnerabilities" WHERE "jobId" = ?',
+        [scanId],
+      );
+      return Number(row?.count ?? 0);
+    });
   }
 }
