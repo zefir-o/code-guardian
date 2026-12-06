@@ -2,7 +2,10 @@ import type { FastifyInstance } from "fastify";
 import { Readable } from "node:stream";
 import { InvalidRepositoryUrlError, OperationOverloadError, ScanSubmissionOverloadError } from "../service/errors.js";
 import { HTTP_MAX_BODY_BYTES } from "./http-limits.js";
-import type { FinishedScanPageResult, FinishedScanResult, ScanResult, ScanService } from "../service/scan-service.js";
+import { GraphqlResponseGate, releaseAfterResponse } from "./graphql-controller.js";
+import type { FinishedScanPageResult, FinishedScanResult, ScanService } from "../service/scan-service.js";
+
+const REST_FINISHED_RESPONSE_RESERVATION_BYTES = 8 * 1024 ** 2;
 
 interface SubmitBody {
   repositoryUrl: string;
@@ -50,6 +53,8 @@ function isStreamedFinishedScan(
 }
 
 export function registerScanController(app: FastifyInstance, service: ScanService): void {
+  const responseGate = new GraphqlResponseGate();
+  app.addHook("onClose", async () => { responseGate.close(); });
   app.post<{ Body: SubmitBody }>(
     "/api/scan",
     {
@@ -110,20 +115,47 @@ export function registerScanController(app: FastifyInstance, service: ScanServic
       const page = limit === undefined && cursor === undefined
         ? undefined
         : { ...(limit !== undefined ? { limit } : {}), ...(cursor !== undefined ? { cursor: String(cursor) } : {}) };
-      let scan: ScanResult | undefined;
+      let settleExecution: (() => void) | undefined;
       try {
-        scan = await service.getScan(request.params.scanId, page, request.signal);
+        const scan = await service.getScan(request.params.scanId, page, request.signal);
+        if (!scan) return reply.code(404).send({ error: "scan not found" });
+        if (scan.status === "Finished") {
+          const onAbort = (): void => {
+            if (!reply.sent) reply.hijack();
+            reply.raw.destroy();
+          };
+          request.signal.addEventListener("abort", onAbort, { once: true });
+          let release: () => void;
+          try {
+            release = await responseGate.acquire(REST_FINISHED_RESPONSE_RESERVATION_BYTES, request.signal);
+          } catch (error) {
+            request.signal.removeEventListener("abort", onAbort);
+            throw error;
+          }
+          if (request.signal.aborted || reply.raw.destroyed || reply.raw.writableEnded) {
+            request.signal.removeEventListener("abort", onAbort);
+            release();
+            if (!reply.sent) reply.hijack();
+            return reply;
+          }
+          settleExecution = releaseAfterResponse(reply, request.signal, onAbort, release);
+        }
+        if (scan.status === "Finished" && isStreamedFinishedScan(scan)) {
+          return reply.type("application/json; charset=utf-8").send(finishedResponse(app, scan));
+        }
+        return reply.send(scan);
       } catch (error) {
+        if (request.signal.aborted || reply.raw.destroyed || reply.raw.writableEnded) {
+          if (!reply.sent) reply.hijack();
+          return reply;
+        }
         if (error instanceof OperationOverloadError) {
           return reply.code(503).header("Retry-After", "1").send({ error: error.message });
         }
         throw error;
+      } finally {
+        settleExecution?.();
       }
-      if (!scan) return reply.code(404).send({ error: "scan not found" });
-      if (scan.status === "Finished" && isStreamedFinishedScan(scan)) {
-        return reply.type("application/json; charset=utf-8").send(finishedResponse(app, scan));
-      }
-      return reply.send(scan);
     },
   );
 }

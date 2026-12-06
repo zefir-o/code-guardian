@@ -52,7 +52,7 @@ docker compose -p "$project" exec -T -e EXPECTED_JOB_COUNT="$expected_jobs" app 
     const database = createSqliteDatabase();
     try {
       const jobs = Number(database.get(`SELECT COUNT(*) AS "count" FROM "jobs"`)?.count ?? 0);
-      const queuedEvents = Number(database.get(`SELECT COUNT(*) AS "count" FROM "job_events" WHERE "status" = "Queued"`)?.count ?? 0);
+      const queuedEvents = Number(database.get(`SELECT COUNT(*) AS "count" FROM "job_events" WHERE "status" = ?`, ["Queued"])?.count ?? 0);
       const expected = Number(process.env.EXPECTED_JOB_COUNT);
       if (jobs !== expected || queuedEvents !== expected) {
         throw new Error(`expected ${expected} jobs and Queued events, received ${jobs} and ${queuedEvents}`);

@@ -14,13 +14,16 @@ function errorMessage(error: unknown): string {
   return message.slice(0, 4000);
 }
 
-function hasErrorCode(error: unknown, code: string): boolean {
+function isDiskFullError(error: unknown): boolean {
   const visited = new Set<object>();
   let current = error;
   while (typeof current === "object" && current !== null) {
     if (visited.has(current)) return false;
     visited.add(current);
-    if ("code" in current && current.code === code) return true;
+    if ("code" in current && current.code === "ENOSPC") return true;
+    if ("code" in current && current.code === "ERR_SQLITE_ERROR" && "errcode" in current && current.errcode === 13) {
+      return true;
+    }
     current = "cause" in current ? current.cause : undefined;
   }
   return false;
@@ -28,7 +31,7 @@ function hasErrorCode(error: unknown, code: string): boolean {
 
 function classifyFailure(error: unknown, stage: ScanStage, signal?: AbortSignal): ScanFailure {
   const message = errorMessage(error);
-  if (hasErrorCode(error, "ENOSPC")) return { code: "DISK_FULL", message };
+  if (isDiskFullError(error)) return { code: "DISK_FULL", message };
   if (error instanceof ScanFailureError) return { code: error.failure.code, message };
   if (signal?.aborted) return { code: "SCAN_ABORTED", message };
   switch (stage) {

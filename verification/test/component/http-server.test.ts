@@ -399,6 +399,46 @@ test("returns opt-in finding pages and forwards limit and cursor options", async
   assert.deepEqual(pages, [{ limit: 1 }, { cursor: "40" }]);
 });
 
+test("REST finding reservations exclude concurrent excess responses until completion", async (t) => {
+  const finding = createFinding();
+  const sendsStarted = deferred<void>();
+  const completeSends = deferred<void>();
+  let blockedSends = 2;
+  let startedSends = 0;
+  let serializedSends = 0;
+  let serviceCalls = 0;
+  const app = await httpServer(t, {
+    async getScan(scanId) {
+      serviceCalls += 1;
+      return { scanId, status: "Finished", criticalVulnerabilities: [finding] };
+    },
+  });
+  app.addHook("onSend", async (_request, _reply, payload) => {
+    serializedSends += 1;
+    if (blockedSends > 0) {
+      blockedSends -= 1;
+      startedSends += 1;
+      if (startedSends === 2) sendsStarted.resolve();
+      await completeSends.promise;
+    }
+    return payload;
+  });
+  const request = () => app.inject({ method: "GET", url: "/api/scan/finished?limit=1" });
+  const first = request();
+  const second = request();
+  await sendsStarted.promise;
+  const third = request();
+  for (let index = 0; index < 5; index += 1) {
+    await new Promise<void>((resolve) => { setImmediate(resolve); });
+  }
+  assert.equal(serializedSends, 2, "the third response must wait for a completed response reservation");
+  completeSends.resolve();
+  const responses = await Promise.all([first, second, third]);
+  for (const response of responses) assert.equal(response.statusCode, 200, response.body);
+  assert.equal(serializedSends, 3);
+  assert.equal(serviceCalls, 3);
+});
+
 test("rejects invalid pagination queries before calling the service", async (t) => {
   let queries = 0;
   const app = await httpServer(t, { async getScan() { queries += 1; return undefined; } });

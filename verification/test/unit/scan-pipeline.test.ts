@@ -227,6 +227,30 @@ test("classifies direct and wrapped ENOSPC errors as DISK_FULL", async () => {
   }
 });
 
+test("classifies SQLite full errors as DISK_FULL", async () => {
+  const sqliteFull = Object.assign(new Error("database or disk is full"), {
+    code: "ERR_SQLITE_ERROR",
+    errcode: 13,
+    errstr: "database or disk is full",
+  });
+  const scenarios: HarnessOverrides[] = [
+    { async process() { throw sqliteFull; } },
+    { async transitionStatus(_id, update) {
+      if (update.status === "Finished") throw sqliteFull;
+    } },
+  ];
+
+  for (const overrides of scenarios) {
+    const harness = pipelineHarness(overrides);
+    await harness.pipeline.run(job);
+    const update = harness.transitions.at(-1)?.update;
+    assert.ok(update?.status === "Failed");
+    assert.equal(update.failure.code, "DISK_FULL");
+    assert.equal(update.failure.message, sqliteFull.message);
+    assert.equal(harness.cleanupCount(), 1);
+  }
+});
+
 test("stops classifying cyclic error causes", async () => {
   const error: { cause?: unknown } = {};
   error.cause = error;
